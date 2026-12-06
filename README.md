@@ -17,6 +17,7 @@
 
 - **Real-Time AI HUD (`F8` / `F7`)**: Ranked Top-8 legal actions (plus End Turn / Potions), run win probability `P(Win)`, value `V`, combat post-fight HP prediction, remaining floors estimate, and millisecond inference latency. Left-drag to move (position saved automatically).
 - **In-Game Settings Menu (`F11` or HUD `⚙` button)**: Adjust all 12 timing/delay settings (combat card, end turn, card select, map travel, macro choices, shop open wait, auto-proceed, game-over pause, menu auto-start, scan interval, hover-tooltip auto-clear, anti-double-click guard) with sliders + `-`/`+` step buttons, 4 speed presets, quick toggles, live real-time application, automatic persistence, and one-click Reset Defaults.
+- **Learning Mode (`F5`, OFF by default)**: A compact, click-to-expand coach for expert players. It explains follow-up lines, tempo windows, engine setup, resource conversion, and archetype completion or transition instead of basic attack/block rules. The optional **Ask Kimi** button sends only the current public game state for a deeper explanation; it never makes decisions or uploads automatically. Configure `KIMI_API_KEY` / `MOONSHOT_API_KEY` or a token in `F11` Settings. Default model: `kimi-k3`.
 - **On-Screen Top-K UI Highlights (`F6`)**: Pulsing gold frame + percentage badge on the #1 recommended card, map node, potion, shop slot, event option, rest option, reward, or card selection (with red target marker on the targeted enemy), plus #2/#3 blue badges. Purely mouse-transparent.
 - **Single-Step Assist (`F9`, OFF by default)**: Enable via the in-game Settings menu (`F11`) or `"assist_click_enabled": true` in config to execute the #1 recommended action one click at a time.
 - **Watchable Auto-Play (`F10`, OFF by default)**: Human-paced automatic play through the game's normal UI entry points, with configurable delays, hover-tooltip anti-blocking hygiene (never hijacks OS cursor), automatic shop inventory opening before purchases, `CardSelect` anti-stall handling, Fairy-in-a-Bottle / Lizard Tail revival guard, Trial event popup guard, duplicate-card argmax parity, optional `auto_restart` (OFF by default; defaults to `AUTO` / `-1` follow-last-run), and optional `background_keep_alive` while auto-play is active.
@@ -118,6 +119,7 @@ server\start_server.ps1 -Weights online            # use online weights instead 
 
 | Key | Action (EN) | 作用（中文） |
 |---|---|---|
+| **F5** | Toggle Learning Mode (default OFF) | 开 / 关学习模式：意图解读、流派分析与可选 Kimi 深入讲解（默认关） |
 | **F6** | Toggle on-screen Top-K highlights (default ON) | 开 / 关游戏画面 Top-K 高亮框（默认开） |
 | **F7** | Toggle details (Δlogit, entropy, legal count, step, encode ms) | 展开 / 收起详情 |
 | **F8** | Show / hide HUD overlay | 显示 / 隐藏 HUD 面板 |
@@ -144,7 +146,9 @@ Most timing & behavior settings can be adjusted live in-game via **`F11`** (or t
 | `language` | `"auto"` | `"auto"` (follow game language), `"zh"`, or `"en"` |
 | `scan_interval_ms` | `100` | Decision-point scan interval in ms |
 | `top_n` | `8` | Max ranked actions shown in HUD |
-| `highlight_key` / `detail_key` / `toggle_key` / `assist_key` / `autoplay_key` / `settings_key` | `F6` / `F7` / `F8` / `F9` / `F10` / `F11` | Hotkeys (Godot `Key` names) |
+| `learning_mode_enabled` | `false` | Show the F5 learning panel with local intent and build explanations |
+| `kimi_api_key` / `kimi_model` | `""` / `"kimi-k3"` | Optional Kimi coaching credentials and model; `KIMI_API_KEY` / `MOONSHOT_API_KEY` take precedence |
+| `highlight_key` / `detail_key` / `toggle_key` / `assist_key` / `autoplay_key` / `settings_key` / `learning_key` | `F6` / `F7` / `F8` / `F9` / `F10` / `F11` / `F5` | Hotkeys (Godot `Key` names) |
 | `highlight_enabled` / `highlight_top_k` | `true` / `3` | On-screen UI highlight toggle & count |
 | `assist_click_enabled` | `false` | Opt-in gate for `F9` single-step assist click |
 | `autoplay_enabled` | `false` | Start with auto-play enabled (`F10` toggles live) |

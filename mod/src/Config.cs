@@ -30,6 +30,12 @@ public sealed class Config
     [JsonPropertyName("assist_key")] public string AssistKey { get; set; } = "F9";
     [JsonPropertyName("autoplay_key")] public string AutoplayKey { get; set; } = "F10";
     [JsonPropertyName("settings_key")] public string SettingsKey { get; set; } = "F11";
+    [JsonPropertyName("learning_key")] public string LearningKey { get; set; } = "F5";
+
+    // ---- Learning Mode & Optional Kimi Explanations ----
+    [JsonPropertyName("learning_mode_enabled")] public bool LearningModeEnabled { get; set; } = false;
+    [JsonPropertyName("kimi_api_key")] public string KimiApiKey { get; set; } = "";
+    [JsonPropertyName("kimi_model")] public string KimiModel { get; set; } = "kimi-k3";
 
     // ---- In-Game Highlight & Single-Step Assist ----
     [JsonPropertyName("highlight_enabled")] public bool HighlightEnabled { get; set; } = true;
@@ -73,6 +79,8 @@ public sealed class Config
         ServerHost = string.IsNullOrWhiteSpace(ServerHost) ? "127.0.0.1" : ServerHost.Trim();
         ServerPort = ServerPort is >= 1 and <= 65535 ? ServerPort : 47800;
         SelectedModel = string.IsNullOrWhiteSpace(SelectedModel) ? "auto" : SelectedModel.Trim();
+        KimiModel = string.IsNullOrWhiteSpace(KimiModel) ? "kimi-k3" : KimiModel.Trim();
+        LearningKey = string.IsNullOrWhiteSpace(LearningKey) ? "F5" : LearningKey.Trim();
         HudScale = float.IsFinite(HudScale) ? Math.Clamp(HudScale, 0.65f, 1.8f) : 1.0f;
         TopN = Math.Clamp(TopN, 1, 16);
         HighlightTopK = Math.Clamp(HighlightTopK, 0, 16);
@@ -100,6 +108,7 @@ public sealed class Config
         HighlightEnabled = d.HighlightEnabled;
         AssistClickEnabled = d.AssistClickEnabled;
         ShowTopbarWinrate = d.ShowTopbarWinrate;
+        LearningModeEnabled = d.LearningModeEnabled;
         AutoplayAutoRestart = d.AutoplayAutoRestart;
         AutoplayCharacter = d.AutoplayCharacter;
         AutoplayAscension = d.AutoplayAscension;

@@ -272,6 +272,13 @@ public sealed class SettingsPanel
             () => _cfg.ShowTopbarWinrate,
             v => { _cfg.ShowTopbarWinrate = v; NotifyChanged(immediateSave: true); });
 
+        HBoxContainer toggleRow3 = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        toggleRow3.AddThemeConstantOverride("separation", (int)(8 * _scale));
+        body.AddChild(toggleRow3);
+        AddTogglePill(toggleRow3, zh ? $"学习模式 ({cfg.LearningKey})" : $"Learning Mode ({cfg.LearningKey})",
+            () => _cfg.LearningModeEnabled,
+            v => { _cfg.LearningModeEnabled = v; NotifyChanged(immediateSave: true); });
+
         if (_server != null)
         {
             HBoxContainer srvRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
@@ -337,6 +344,25 @@ public sealed class SettingsPanel
                 NotifyChanged(immediateSave: true);
             },
             idx => idx == 0 ? (zh ? "跟随上局" : "Follow Last") : $"A{idx - 1}");
+
+        AddSectionHeader(body, zh ? "学习模式 / Kimi 深入讲解" : "Learning Mode / Kimi Coaching");
+        AddTextRow(body, zh ? "Kimi API Token" : "Kimi API Token",
+            () => _cfg.KimiApiKey,
+            v => _cfg.KimiApiKey = v,
+            secret: true,
+            placeholder: zh ? "留空则读取 KIMI_API_KEY" : "Empty = use KIMI_API_KEY");
+        AddTextRow(body, zh ? "Kimi 模型" : "Kimi Model",
+            () => _cfg.KimiModel,
+            v => _cfg.KimiModel = v,
+            secret: false,
+            placeholder: "kimi-k3");
+        Label privacy = MakeLabel(body,
+            zh ? "仅点击学习面板的「Kimi 深入讲解」时发送当前公开局面；Token 优先读取 KIMI_API_KEY / MOONSHOT_API_KEY 环境变量。" : "Public game state is sent only when you click Ask Kimi. KIMI_API_KEY / MOONSHOT_API_KEY take precedence.",
+            12, Hud.Muted);
+        privacy.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        Button getToken = MakeButton(body, zh ? "🌐 打开 Kimi API 控制台" : "🌐 Open Kimi API Console", 12,
+            new Color(Hud.Gold, 0.10f), new Color(Hud.Gold, 0.50f), Hud.Gold);
+        getToken.Pressed += () => OS.ShellOpen("https://platform.kimi.com/console/api-keys");
 
         // ---- Section 2: Combat & Action Delays ----
         AddSectionHeader(body, zh ? "战斗与操作时长（毫秒 / 秒）" : "Combat & Action Delays (ms / s)");
@@ -874,6 +900,43 @@ public sealed class SettingsPanel
         next.Pressed += () => Step(1);
         valBtn.Pressed += () => Step(1);
         _refreshers.Add(Sync);
+    }
+
+    private void AddTextRow(
+        Control parent,
+        string label,
+        Func<string> getter,
+        Action<string> setter,
+        bool secret,
+        string placeholder)
+    {
+        HBoxContainer row = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        row.AddThemeConstantOverride("separation", (int)(8 * _scale));
+        parent.AddChild(row);
+        Label title = MakeLabel(row, label, 13, Hud.Cream);
+        title.CustomMinimumSize = new Vector2(130 * _scale, 0);
+        LineEdit input = new LineEdit
+        {
+            Text = getter(),
+            PlaceholderText = placeholder,
+            Secret = secret,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            FocusMode = Control.FocusModeEnum.All,
+        };
+        if (Hud.BodyFont != null) input.AddThemeFontOverride("font", Hud.BodyFont);
+        input.AddThemeFontSizeOverride("font_size", Math.Max(10, (int)(13 * _scale)));
+        row.AddChild(input);
+        input.TextChanged += value =>
+        {
+            if (_suppressCallbacks) return;
+            setter(value.Trim());
+            NotifyChanged(immediateSave: false);
+        };
+        input.FocusExited += FlushSaveNow;
+        _refreshers.Add(() =>
+        {
+            if (!input.HasFocus()) input.Text = getter();
+        });
     }
 
     private void AddTimerRow(

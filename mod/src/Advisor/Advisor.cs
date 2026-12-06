@@ -3,11 +3,14 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
 using Godot;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Runs;
 using SpireAdvisor.Decisions;
 using SpireAdvisor.Game;
+using SpireAdvisor.Learning;
 using SpireAdvisor.Net;
 using SpireAdvisor.Ui;
 using SpireHost.Driver;
@@ -32,8 +35,13 @@ public sealed class AdvisorLoop : IDisposable
     private readonly SettingsPanel _settings;
     private readonly Highlighter _marks;
     private readonly AutoPlay _autoPlay;
-    private readonly Key _highlightKey, _toggleKey, _detailKey, _assistKey, _autoplayKey, _settingsKey;
-    private bool _highlightDown, _toggleDown, _detailDown, _assistDown, _autoplayDown, _settingsDown;
+    private readonly LearningPanel _learning;
+    private readonly KimiClient _kimi = new KimiClient();
+    private readonly Key _highlightKey, _toggleKey, _detailKey, _assistKey, _autoplayKey, _settingsKey, _learningKey;
+    private bool _highlightDown, _toggleDown, _detailDown, _assistDown, _autoplayDown, _settingsDown, _learningDown;
+    private string _learningPrompt = "";
+    private long _learningRenderedSerial = -1;
+    private int _learningRequest;
     private int _seenConnectGen = -1;
     private string _liveModelName = "";
     private string _liveModelFile = "";
@@ -72,6 +80,7 @@ public sealed class AdvisorLoop : IDisposable
     private readonly List<string> _shownLabels = new List<string>();
     private DecisionKind _shownKind;
     private ScanState _shownState;
+    private Decision? _shownDecision;
     private string _contextLine = "";
     private JsonObject? _reply;
     private double? _runPwin;
@@ -125,6 +134,7 @@ public sealed class AdvisorLoop : IDisposable
         _assistKey = ParseKeyOrDefault(cfg.AssistKey, Key.F9);
         _autoplayKey = ParseKeyOrDefault(cfg.AutoplayKey, Key.F10);
         _settingsKey = ParseKeyOrDefault(cfg.SettingsKey, Key.F11);
+        _learningKey = ParseKeyOrDefault(cfg.LearningKey, Key.F5);
         _hud = new Hud(root, cfg.HudScale, new Vector2(cfg.HudX, cfg.HudY), cfg.StartVisible, cfg.StartDetailed);
         _hud.SetKeysHint(cfg.DetailKey, cfg.ToggleKey, cfg.SettingsKey);
         _topBarWinRate = new TopBarWinRate(cfg.ShowTopbarWinrate);
@@ -151,6 +161,11 @@ public sealed class AdvisorLoop : IDisposable
                 }
             },
             server);
+        _learning = new LearningPanel(root, cfg.HudScale);
+        _learning.CloseRequested = () => SetLearningMode(false);
+        _learning.OpenSettingsRequested = () => _settings.Toggle();
+        _learning.KimiRequested = () => _ = ExplainWithKimi();
+        _learning.SetEnabled(cfg.LearningModeEnabled);
         _autoPlay.OnAutoPaused = msg =>
         {
             _autoPlayWarning = msg;
@@ -165,8 +180,10 @@ public sealed class AdvisorLoop : IDisposable
             _marks.Enabled = _cfg.HighlightEnabled;
             _topBarWinRate.Enabled = _cfg.ShowTopbarWinrate;
             _topBarWinRate.Sync(IsInSoloRun());
+            _learning.SetEnabled(_cfg.LearningModeEnabled);
             _lastMarked = -1;
             RefreshBackgroundGuard();
+            RenderLearning();
             Render();
         };
         _settings.Closed = () =>
@@ -189,6 +206,7 @@ public sealed class AdvisorLoop : IDisposable
     public void Dispose()
     {
         try { _topBarWinRate.Dispose(); } catch { }
+        try { _kimi.Dispose(); } catch { }
         try { _client.Dispose(); } catch { }
     }
 
@@ -723,6 +741,7 @@ public sealed class AdvisorLoop : IDisposable
         bool a = Input.IsKeyPressed(_assistKey);
         bool ap = Input.IsKeyPressed(_autoplayKey);
         bool st = Input.IsKeyPressed(_settingsKey);
+        bool learn = Input.IsKeyPressed(_learningKey);
 
         if (h && !_highlightDown)
         {
@@ -759,6 +778,10 @@ public sealed class AdvisorLoop : IDisposable
             ConnectionStatus(null);
             Render();
         }
+        if (learn && !_learningDown)
+        {
+            SetLearningMode(!_cfg.LearningModeEnabled);
+        }
         if (st && !_settingsDown)
         {
             _settings.Toggle();
@@ -770,6 +793,17 @@ public sealed class AdvisorLoop : IDisposable
         _assistDown = a;
         _autoplayDown = ap;
         _settingsDown = st;
+        _learningDown = learn;
+    }
+
+    private void SetLearningMode(bool enabled)
+    {
+        _cfg.LearningModeEnabled = enabled;
+        _cfg.Save(_configPath);
+        _learning.SetEnabled(enabled);
+        _learningRenderedSerial = -1;
+        _settings.RefreshFromConfig();
+        RenderLearning();
     }
 
     /// <summary>Applies the recommended action of the current decision (only when assist_click_enabled is true).</summary>
@@ -798,6 +832,7 @@ public sealed class AdvisorLoop : IDisposable
         AskDecision = null;
         _lastHash = 0;
         _shownSerial = -1;
+        _shownDecision = null;
         _reply = null;
         _runPwin = null;
         _topBarWinRate.SetWinRate(null);
@@ -819,6 +854,8 @@ public sealed class AdvisorLoop : IDisposable
         _skipNextStepIncrement = false;
         _serverError = "";
         _liveFrameCharacter = "";
+        _learningPrompt = "";
+        _learningRenderedSerial = -1;
         _rfMismatchStreak = 0;
         _lastMismatchRf = 0;
         InputLog.Events.Clear();
@@ -854,6 +891,7 @@ public sealed class AdvisorLoop : IDisposable
             _hud.SetMetrics(null, null, null, null, null);
             _marks.Clear();
             UpdateMismatchWarning();
+            RenderLearning();
             return;
         }
         if (r.State == ScanState.Busy)
@@ -893,6 +931,7 @@ public sealed class AdvisorLoop : IDisposable
         _serverError = "";
         ResolvePrevious(r);
         _shownState = r.State;
+        _shownDecision = d;
         _shownKind = d.Kind;
         _shownActions.Clear();
         _shownActions.AddRange(d.Actions);
@@ -1359,6 +1398,7 @@ public sealed class AdvisorLoop : IDisposable
     {
         UpdateHeaderModel();
         UpdateMismatchWarning();
+        RenderLearning();
         if (_shownState is ScanState.NoRun or ScanState.Multiplayer)
         {
             return;
@@ -1455,6 +1495,74 @@ public sealed class AdvisorLoop : IDisposable
             : $"entropy {Num(reply["entropy"]):0.00} (norm {Num(reply["entropy_norm"]):0.00}) · {acts.Count} legal · step {_step} · encode {_encodeMs:0.0} ms";
         _hud.SetRows(rows, extra, "", footer);
         MarkOnGameUi(merged);
+    }
+
+    private void RenderLearning()
+    {
+        if (!_cfg.LearningModeEnabled)
+        {
+            return;
+        }
+        if (_shownState is ScanState.NoRun or ScanState.Multiplayer)
+        {
+            if (_learningRenderedSerial != -2)
+            {
+                _learningRenderedSerial = -2;
+                _learning.SetWaiting();
+            }
+            return;
+        }
+        if (_learningRenderedSerial == _serial)
+        {
+            return;
+        }
+        JsonObject? reply = _shownSerial == _serial ? _reply : null;
+        if (reply == null)
+        {
+            _learning.SetWaiting();
+            return;
+        }
+        if (_shownDecision == null)
+        {
+            return;
+        }
+        LearningExplanation explanation = LearningCoach.Create(_shownDecision, _shownLabels, reply);
+        _learningPrompt = explanation.Prompt;
+        _learning.SetExplanation(explanation.Intent, explanation.Lesson);
+        _learningRenderedSerial = _serial;
+    }
+
+    private async Task ExplainWithKimi()
+    {
+        if (!_cfg.LearningModeEnabled || string.IsNullOrEmpty(_learningPrompt))
+        {
+            _learning.SetKimiError(Labels.Chinese ? "请等待当前推荐生成后再请求讲解。" : "Wait for the current recommendation first.");
+            return;
+        }
+        if (!KimiClient.HasApiKey(_cfg))
+        {
+            _learning.SetKimiError(Labels.Chinese ? "未配置 Kimi Token：请按 F11 在学习模式设置中填写。" : "No Kimi token: open F11 Learning Mode settings to configure it.");
+            return;
+        }
+        int request = ++_learningRequest;
+        string prompt = _learningPrompt;
+        _learning.SetKimiBusy();
+        try
+        {
+            string text = await _kimi.ExplainAsync(_cfg, prompt, CancellationToken.None);
+            if (request == _learningRequest)
+            {
+                _learning.SetKimiResult(text);
+            }
+        }
+        catch (Exception e)
+        {
+            Log.Warn("Kimi explanation failed: " + e.Message);
+            if (request == _learningRequest)
+            {
+                _learning.SetKimiError((Labels.Chinese ? "Kimi 请求失败：" : "Kimi request failed: ") + e.Message);
+            }
+        }
     }
 
     private long _lastMarked = -1;
