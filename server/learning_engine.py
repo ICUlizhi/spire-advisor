@@ -1606,10 +1606,24 @@ def compute_step_review(
     )
 
     verb = prev.action_verbs.get(prev_action, 0)
+    cur_kind = int(cur_frame.kind)
+    cur_turn = int(cur_frame.gvals[int(S.G.COMBAT_ROUND)]) if cur_in_combat else 0
+    _rng_reveal_kinds = (
+        int(S.Kind.CARD_REWARD),
+        int(S.Kind.REWARD),
+        int(S.Kind.EVENT),
+        int(S.Kind.SHOP),
+        int(S.Kind.TREASURE),
+        int(S.Kind.BUNDLE),
+        int(S.Kind.CRYSTAL),
+    )
     stochastic = (
-        verb == int(S.Verb.END_TURN)
+        verb in (int(S.Verb.END_TURN), int(S.Verb.CRYSTAL_CLICK), int(S.Verb.USE_POTION))
         or (verb == int(S.Verb.PLAY_CARD) and prev.action_is_draw.get(prev_action, False))
-        or (verb == int(S.Verb.TRAVEL) and cur_in_combat)
+        or (prev.in_combat != cur_in_combat)
+        or (same_combat and cur_turn > prev.turn)
+        or (verb == int(S.Verb.TRAVEL) and (cur_in_combat or cur_kind in _rng_reveal_kinds))
+        or (cur_kind != prev.kind and cur_kind in _rng_reveal_kinds)
         or (prev.kind == int(S.Kind.EVENT))
     )
 
@@ -3852,6 +3866,21 @@ def explain_frame(
     alt_row = compare_row if valid_compare else int(
         policy_dist.get("alt_branch_row", policy_dist.get("top2_row", -1))
     )
+    if (
+        alt_row in banned_rows
+        or alt_row == top_row
+        or (top_row >= 0 and alt_row >= 0 and _action_equiv_key(frame, alt_row) == _action_equiv_key(frame, top_row))
+    ):
+        alt_row = -1
+        for a in actions_sorted:
+            r = int(a["row"])
+            if (
+                not a.get("banned")
+                and r != top_row
+                and (top_row < 0 or _action_equiv_key(frame, r) != _action_equiv_key(frame, top_row))
+            ):
+                alt_row = r
+                break
 
     # Build macro counterfactual frames + causal probe frames and evaluate EVERYTHING in ONE
     # combined batched GPU/MPS forward pass (~2x faster than separate CF & causal batches!).

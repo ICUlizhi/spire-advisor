@@ -1696,9 +1696,11 @@ class AdvisorEngine:
             key = (frame.episode_id, frame.step_id)
 
             # Duplicate (episode_id, step_id) returns cached response without observing twice.
+            # Strip step_review on cache hits so reconnects never double-count the previous move.
             if not peek and state.last_key == key and state.last_response is not None:
+                cached_resp = {k: v for k, v in state.last_response.items() if k != "step_review"}
                 return {
-                    **state.last_response,
+                    **cached_resp,
                     "id": req_id,
                     "model_file": m.ckpt_path.name,
                     "model_character": model_char,

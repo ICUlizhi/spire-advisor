@@ -999,6 +999,90 @@ class TestEndToEndLearningEngineAndTCP(unittest.TestCase):
         self.assertEqual(le._classify_action_role(fr_cr2, 0, self.vocab, self.catalog, set()), "crystal_big")
         self.assertEqual(le._classify_action_role(fr_cr2, 1, self.vocab, self.catalog, set()), "crystal_small")
 
+    def test_cache_hit_no_duplicate_review_and_combat_exit_stochastic(self) -> None:
+        vh, ch = int(self.vocab.hash), int(self.catalog.hash)
+        silent = self._id("character", "SILENT")
+        strike = self._id("card", "STRIKE_SILENT")
+        defend = self._id("card", "DEFEND_SILENT")
+        footwork = self._id("card", "FOOTWORK")
+
+        # Step 1: Combat frame with two identical Strikes + End Turn
+        fb1 = self._enrich(
+            _pack_obs_frame(
+                vocab_hash=vh, catalog_hash=ch, episode_id=120, step_id=1,
+                kind=int(S.Kind.COMBAT), in_combat=True, floor=5,
+                seats=[(0, silent, 2)], creatures=[(0, 1, 50, 0), (-1, 1, 6, 0)],
+                cards=[
+                    (int(S.Zone.HAND), 0, 1, strike, 0),
+                    (int(S.Zone.HAND), 1, 1, strike, 0),
+                ],
+                map_nodes=3,
+                actions=[
+                    (int(S.Verb.PLAY_CARD), 0, 1),
+                    (int(S.Verb.PLAY_CARD), 1, 1),
+                    (int(S.Verb.END_TURN), -1, -1),
+                ],
+                include_forecast=True, include_calc=True, include_struct_ref=True,
+                include_public_v2=True, include_calc5=True, include_calc6=True,
+            ),
+            hp=50, max_hp=70, card_src_rows={0: 0, 1: 1},
+        )
+        r1 = self.eng.infer(req_id=201, game="w7_reg", frame_bytes=fb1, prev_action=-1, peek=False)
+        self.assertTrue(r1["ok"])
+        top1 = int(r1["policy_dist"]["top1_row"])
+        # Pick the alternate copy if top1 is one of the duplicate Strikes
+        chosen = (1 - top1) if top1 in (0, 1) else top1
+
+        # Interleaved peek=True frame MUST NOT clobber prev_eval or emit step_review
+        r_peek = self.eng.infer(req_id=202, game="w7_reg", frame_bytes=fb1, prev_action=-1, peek=True)
+        self.assertNotIn("step_review", r_peek)
+
+        # Step 2: Transition COMBAT -> CARD_REWARD (ending combat reveals random card offers -> stochastic=True!)
+        fb2 = _pack_obs_frame(
+            vocab_hash=vh, catalog_hash=ch, episode_id=120, step_id=2,
+            kind=int(S.Kind.CARD_REWARD), in_combat=False, floor=5,
+            seats=[(0, silent, 3)],
+            cards=[
+                (int(S.Zone.DECK), -1, 5, strike, 0),
+                (int(S.Zone.DECK), -1, 4, defend, 0),
+                (int(S.Zone.OFFER), 0, 1, footwork, 0),
+            ],
+            map_nodes=3,
+            actions=[(int(S.Verb.PICK_OFFER_CARD), 2, -1), (int(S.Verb.SKIP), -1, -1)],
+            include_forecast=True, include_calc=True, include_struct_ref=True,
+            include_public_v2=True, include_calc5=True, include_calc6=True,
+        )
+        fr2 = parse_frame(fb2, verify_hashes=False)
+        t2 = [le._tbl(fr2, i).copy() for i in range(int(S.N_TABLES))]
+        t2[int(S.Table.ACTIONS)][0, int(S.ActionCol.SRC_TABLE)] = int(S.Table.CARDS)
+        t2[int(S.Table.ACTIONS)][0, int(S.ActionCol.SRC_ROW)] = 2
+        fb2 = bytes(le.repack_frame(fr2, tables=t2).payload)
+
+        r2 = self.eng.infer(req_id=203, game="w7_reg", frame_bytes=fb2, prev_action=chosen, peek=False)
+        self.assertIn("step_review", r2)
+        sr2 = r2["step_review"]
+        self.assertTrue(sr2["agreed"])
+        self.assertEqual(sr2["grade"], "top")
+        self.assertTrue(sr2["stochastic_transition"])
+        self.assertIsNone(sr2["delta_hp_pred"])
+
+        # Re-sending the exact same (episode_id=120, step_id=2) cache hit MUST NOT re-emit step_review!
+        r2_cached = self.eng.infer(req_id=204, game="w7_reg", frame_bytes=fb2, prev_action=-1, peek=False)
+        self.assertTrue(r2_cached["ok"])
+        self.assertNotIn("step_review", r2_cached)
+
+        # Defensive banned alt_row fallback in explain_frame
+        st = self.eng._get_game("w7_reg")
+        top2 = int(r2["policy_dist"]["top1_row"])
+        alt2 = int(r2["policy_dist"]["top2_row"])
+        for a in st.last_response["actions"]:
+            if int(a["row"]) == alt2:
+                a["banned"] = True
+                a["prob"] = 0.0
+        ex_ban = self.eng.explain(req_id=205, game="w7_reg", compare_row=alt2)
+        self.assertTrue(ex_ban["ok"])
+        self.assertNotEqual(int(ex_ban["alt_row"]), alt2)
+
 
 if __name__ == "__main__":
     unittest.main()
