@@ -26,10 +26,12 @@ public sealed class LearningPanel
     private readonly VBoxContainer _tabIntent;
     private readonly Label _deepBadge;
     private readonly Button _reExplainBtn;
+    private readonly Button _copyIntentBtn;
     private readonly Label _intentLabel;
 
     // Tab 1: Post-Move Review & Run Key Divergences
     private readonly VBoxContainer _tabReview;
+    private readonly Label _reviewScorecardLabel;
     private readonly Label _reviewLatestLabel;
     private readonly Label _reviewHistoryLabel;
     private readonly Button _kimiReviewBtn;
@@ -43,9 +45,11 @@ public sealed class LearningPanel
     private readonly Button _kimiFastBtn;
     private readonly Button _kimiDeepBtn;
     private readonly Button _kimiDivBtn;
+    private readonly Button _copyKimiBtn;
     private readonly Label _kimiStatus;
     private readonly Label _kimiText;
 
+    private readonly Button _blindButton;
     private readonly Button _expandButton;
     private readonly float _scale;
     private bool _dragging;
@@ -58,6 +62,7 @@ public sealed class LearningPanel
 
     public Action? CloseRequested;
     public Action? OpenSettingsRequested;
+    public Action? BlindToggleRequested;
     public Action? DeepExplainRequested;
     public Action<bool>? KimiRequested; // bool deep
     public Action<bool>? KimiReviewRequested; // bool deep
@@ -107,6 +112,8 @@ public sealed class LearningPanel
         Control spacer = new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore };
         head.AddChild(spacer);
         MakeLabel(head, "F5", 11, Hud.GoldDim);
+        _blindButton = MakeButton(head, zh ? "盲练" : "Blind", Hud.Gold);
+        _blindButton.Pressed += () => BlindToggleRequested?.Invoke();
         _expandButton = MakeButton(head, zh ? "展开" : "Open", Hud.Good);
         _expandButton.Pressed += ToggleExpanded;
         Button close = MakeButton(head, "✕", Hud.Gold);
@@ -164,12 +171,15 @@ public sealed class LearningPanel
         _deepBadge.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         _reExplainBtn = MakeButton(intentTools, zh ? "↻ 反事实/因果归因" : "↻ Deep Explain", Hud.Good);
         _reExplainBtn.Pressed += () => DeepExplainRequested?.Invoke();
+        _copyIntentBtn = MakeButton(intentTools, zh ? "📋 复制" : "📋 Copy", Hud.Cream);
+        _copyIntentBtn.Pressed += () => CopyToClipboard(_intentLabel.Text, _copyIntentBtn);
         _intentLabel = MakeLabel(_tabIntent, "", 13, Hud.Cream);
 
         // Tab 1: Post-Move Review & Divergences
         _tabReview = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
         _tabReview.AddThemeConstantOverride("separation", (int)(6 * _scale));
         _body.AddChild(_tabReview);
+        _reviewScorecardLabel = MakeLabel(_tabReview, zh ? "本局统计：尚无出手记录" : "Run accuracy: no moves recorded yet", 12, Hud.Good, true);
         HBoxContainer revTools = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         revTools.AddThemeConstantOverride("separation", (int)(6 * _scale));
         _tabReview.AddChild(revTools);
@@ -211,6 +221,8 @@ public sealed class LearningPanel
         _kimiDivBtn = MakeButton(kimiRow2, zh ? "🔍 复盘上步分歧" : "🔍 Review Last Move", Hud.Gold);
         _kimiDivBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         _kimiDivBtn.Pressed += () => KimiReviewRequested?.Invoke(true);
+        _copyKimiBtn = MakeButton(kimiRow2, zh ? "📋 复制" : "📋 Copy", Hud.Cream);
+        _copyKimiBtn.Pressed += () => CopyToClipboard(_kimiText.Text, _copyKimiBtn);
         Button settingsBtn = MakeButton(kimiRow2, zh ? "⚙ Token (F11)" : "⚙ Token (F11)", Hud.Cream);
         settingsBtn.Pressed += () => OpenSettingsRequested?.Invoke();
 
@@ -237,6 +249,18 @@ public sealed class LearningPanel
         _titleLabel.Text = blind
             ? (zh ? "◎ 高阶学习 · 盲练" : "◎ Coach · Blind Quiz")
             : (zh ? "◎ 高阶学习" : "◎ Grandmaster Coach");
+        _blindButton.Text = blind ? (zh ? "盲练:开" : "Blind:ON") : (zh ? "盲练" : "Blind");
+        Color bAccent = blind ? Hud.Good : Hud.Gold;
+        _blindButton.AddThemeColorOverride("font_color", bAccent);
+        StyleBoxFlat st = new StyleBoxFlat
+        {
+            BgColor = blind ? new Color(Hud.Good, 0.22f) : new Color(Hud.Gold, 0.10f),
+            BorderColor = new Color(bAccent, blind ? 0.85f : 0.48f),
+        };
+        st.SetBorderWidthAll(1);
+        st.SetCornerRadiusAll((int)(5 * _scale));
+        st.SetContentMarginAll(5 * _scale);
+        _blindButton.AddThemeStyleboxOverride("normal", st);
         FitToViewport();
     }
 
@@ -292,6 +316,7 @@ public sealed class LearningPanel
         }
         _intentLabel.Text = exp.Intent;
         _buildLabel.Text = exp.Build;
+        _copyIntentBtn.Text = zh ? "📋 复制" : "📋 Copy";
         if (exp.HasDeepExplain)
         {
             _deepBadge.Text = zh
@@ -326,11 +351,12 @@ public sealed class LearningPanel
         _scroll.ScrollVertical = 0;
     }
 
-    public void SetStepReview(StepReviewEntry latest, IReadOnlyList<StepReviewEntry> keyDivergences)
+    public void SetStepReview(StepReviewEntry latest, IReadOnlyList<StepReviewEntry> keyDivergences, RunReviewStats stats)
     {
         bool zh = Labels.Chinese;
         _divergenceCount = keyDivergences.Count;
         _tabButtons[1].Text = zh ? $"复盘({_divergenceCount})" : $"Review({_divergenceCount})";
+        _reviewScorecardLabel.Text = stats.Format(zh);
 
         _reviewBanner.Visible = true;
         _reviewBanner.Text = (zh ? "上步：" : "Last: ") + latest.SummaryLine;
@@ -370,6 +396,7 @@ public sealed class LearningPanel
         _tabButtons[1].Text = zh ? "复盘(0)" : "Review(0)";
         _reviewBanner.Visible = false;
         _reviewBanner.Text = "";
+        _reviewScorecardLabel.Text = zh ? "本局统计：尚无出手记录" : "Run accuracy: no moves recorded yet";
         _reviewLatestLabel.Text = zh ? "出手一步后，此处会立即给出评级与实测 Δ胜率 / Δq10。" : "Make a move to see realized ΔP(Win), ΔV, Δq10, and move grade.";
         _reviewHistoryLabel.Text = zh ? "暂无重大分歧。" : "No major divergences yet.";
     }
@@ -416,7 +443,19 @@ public sealed class LearningPanel
         _kimiReviewBtn.Disabled = false;
         _kimiStatus.Text = Labels.Chinese ? "✓ 讲解已生成（基于公开局面与 SpireNet 分布）" : "✓ Coaching generated from public state & SpireNet distributions";
         _kimiText.Text = text;
+        _copyKimiBtn.Text = Labels.Chinese ? "📋 复制" : "📋 Copy";
         FitToViewport();
+    }
+
+    private static void CopyToClipboard(string text, Button btn)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        try
+        {
+            DisplayServer.ClipboardSet(text);
+            btn.Text = Labels.Chinese ? "✓ 已复制" : "✓ Copied";
+        }
+        catch { }
     }
 
     public void SetKimiError(string text)
@@ -443,6 +482,7 @@ public sealed class LearningPanel
         _summary.CustomMinimumSize = new Vector2(innerW, 0);
         _reviewBanner.CustomMinimumSize = new Vector2(innerW, 0);
         _intentLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
+        _reviewScorecardLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
         _reviewLatestLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
         _reviewHistoryLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
         _buildLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);

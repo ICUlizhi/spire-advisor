@@ -67,13 +67,22 @@ public sealed class PolicyAnalysis
         result.EffectiveBranches = effective;
         result.ConvictionTag = ConvictionLabel(convKey, zh);
 
-        // Alternative branch (prefer server's distinct role alt_branch_row)
+        // Alternative branch (prefer server's distinct role alt_branch_row; compare against merged top1_row)
+        int topRow = pdist != null ? ReadInt(pdist["top1_row"], actions[0].Row) : actions[0].Row;
+        int topCopies = pdist != null ? Math.Max(1, ReadInt(pdist["top1_copies"], 1)) : 1;
+        int nDistinct = pdist != null ? ReadInt(pdist["n_distinct"], actions.Count) : actions.Count;
         int altRow = pdist != null ? ReadInt(pdist["alt_branch_row"], -1) : -1;
-        if (altRow < 0 || altRow >= d.Actions.Count || altRow == actions[0].Row)
+        if (altRow < 0 || altRow >= d.Actions.Count || altRow == topRow)
         {
-            string topRole = actions[0].Role;
-            var altItem = actions.Skip(1).FirstOrDefault(a => a.Role != topRole && a.Prob >= Math.Max(0.12, (actions.Count > 1 ? actions[1].Prob : 0) * 0.45));
-            altRow = !string.IsNullOrEmpty(altItem.Label) ? altItem.Row : (actions.Count > 1 ? actions[1].Row : -1);
+            var topItem = actions.FirstOrDefault(a => a.Row == topRow);
+            string topRole = !string.IsNullOrEmpty(topItem.Label) ? topItem.Role : actions[0].Role;
+            var altItem = actions.FirstOrDefault(a => a.Row != topRow && a.Role != topRole && a.Prob >= Math.Max(0.12, (actions.Count > 1 ? actions[1].Prob : 0) * 0.45));
+            if (!string.IsNullOrEmpty(altItem.Label)) altRow = altItem.Row;
+            else
+            {
+                var nextItem = actions.FirstOrDefault(a => a.Row != topRow);
+                altRow = !string.IsNullOrEmpty(nextItem.Label) ? nextItem.Row : -1;
+            }
         }
         if (altRow >= 0 && altRow < d.Actions.Count)
         {
@@ -138,7 +147,10 @@ public sealed class PolicyAnalysis
 
         // 2. Full HL-Gauss Value Distribution (val_dist)
         StringBuilder promptSb = new StringBuilder();
-        promptSb.AppendLine($"Conviction={convKey}, margin_logit={(margin > 50 ? "forced" : margin.ToString("0.00"))}, top3_mass={top3:0.000}, entropy={entropy:0.000}, effective_branches={effective:0.00}");
+        string dupTag = (topCopies > 1 || nDistinct < actions.Count)
+            ? $", n_distinct_branches={nDistinct}, top1_identical_copies={topCopies}"
+            : "";
+        promptSb.AppendLine($"Conviction={convKey}, margin_logit={(margin > 50 ? "forced" : margin.ToString("0.00"))}, top3_mass={top3:0.000}, entropy={entropy:0.000}, effective_branches={effective:0.00}{dupTag}");
         promptSb.AppendLine("Role probability distribution: " + string.Join("; ", rolePrompt));
         if (pdist?["target_mass"] is JsonArray tm2 && tm2.Count > 0)
         {

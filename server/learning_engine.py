@@ -516,7 +516,7 @@ def _classify_action_role(
                     return "shop_relic"
                 if ref_tbl == int(S.Table.POTIONS):
                     return "shop_potion"
-                kname = _vocab_name(vocab, "shop_entry", key_id).upper() if key_id > 0 else ""
+                kname = _vocab_name(vocab, "shop_section", key_id).upper() if key_id > 0 else ""
                 if "REMOV" in kname or "PURGE" in kname or ref_tbl < 0:
                     return "shop_remove"
                 return "shop_card"
@@ -530,6 +530,62 @@ def _classify_action_role(
     return "other"
 
 
+def _action_equiv_key(frame: Frame, act_row: int) -> tuple[Any, ...]:
+    """Semantic equivalence key merging identical card/potion copies while keeping distinct targets separate."""
+    acts = _tbl(frame, int(S.Table.ACTIONS))
+    if act_row < 0 or act_row >= len(acts):
+        return ("oob", act_row)
+    a = acts[act_row]
+    verb = int(a[int(S.ActionCol.VERB)])
+    stbl = int(a[int(S.ActionCol.SRC_TABLE)])
+    srow = int(a[int(S.ActionCol.SRC_ROW)])
+    trow = int(a[int(S.ActionCol.TGT_ROW)])
+
+    if verb == int(S.Verb.PLAY_CARD) and stbl == int(S.Table.CARDS):
+        cards = _tbl(frame, int(S.Table.CARDS))
+        if 0 <= srow < len(cards):
+            c = cards[srow]
+            return (
+                "play",
+                int(c[int(S.CardCol.CARD_ID)]),
+                int(c[int(S.CardCol.UPGRADE_LEVEL)]),
+                int(c[int(S.CardCol.ENERGY_COST)]),
+                int(c[int(S.CardCol.STAR_COST)]),
+                int(c[int(S.CardCol.ENCHANT_ID)]),
+                int(c[int(S.CardCol.AFFLICTION_ID)]),
+                int(c[int(S.CardCol.REPLAY_COUNT)]),
+                trow,
+            )
+    if verb in (int(S.Verb.SELECT_CARD), int(S.Verb.PICK_OFFER_CARD)) and stbl == int(S.Table.CARDS):
+        cards = _tbl(frame, int(S.Table.CARDS))
+        if 0 <= srow < len(cards):
+            c = cards[srow]
+            return (
+                "card_pick",
+                verb,
+                int(c[int(S.CardCol.CARD_ID)]),
+                int(c[int(S.CardCol.UPGRADE_LEVEL)]),
+                int(c[int(S.CardCol.ENERGY_COST)]),
+                int(c[int(S.CardCol.ENCHANT_ID)]),
+            )
+    if verb in (int(S.Verb.USE_POTION), int(S.Verb.DISCARD_POTION)) and stbl == int(S.Table.POTIONS):
+        pots = _tbl(frame, int(S.Table.POTIONS))
+        if 0 <= srow < len(pots):
+            return ("pot", verb, int(pots[srow, int(S.PotionCol.POTION_ID)]), trow)
+    return ("raw", verb, stbl, srow, trow)
+
+
+def _branch_logsumexp(values: list[float]) -> float:
+    """Numerically stable log-sum-exp of action logits belonging to one semantic branch."""
+    if not values:
+        return -1e9
+    m = max(values)
+    if not math.isfinite(m):
+        return m
+    s = sum(math.exp(v - m) for v in values if math.isfinite(v))
+    return m + math.log(max(s, 1e-30))
+
+
 def analyze_policy_dist(
     frame: Frame,
     actions_sorted: list[dict[str, Any]],
@@ -538,19 +594,28 @@ def analyze_policy_dist(
     vocab: Any,
     catalog: Any,
 ) -> dict[str, Any]:
-    """Decompose the full action probability distribution across all legal actions."""
+    """Decompose the full action probability distribution across all legal actions.
+
+    Deduplicates semantically identical copies (e.g. two identical Defends in hand) before
+    computing conviction, top1/top2 branch log-odds margin (logsumexp), effective branches,
+    and alt_branch_row so duplicate starter cards never cause false 'knife_edge (Δz 0.00)'
+    readings, negative margins, or self-comparisons.
+    """
     legal_items = [a for a in actions_sorted if not a.get("banned")]
     n_legal = len(legal_items)
     if n_legal == 0:
         return {
             "n_legal": 0,
+            "n_distinct": 0,
             "entropy": 0.0,
             "entropy_norm": 0.0,
             "effective_branches": 1.0,
             "top1_row": -1,
             "top1_prob": 0.0,
+            "top1_copies": 0,
             "top2_row": -1,
             "top2_prob": 0.0,
+            "top2_copies": 0,
             "top3_mass": 0.0,
             "margin_logit": 0.0,
             "prob_ratio": 1.0,
@@ -561,18 +626,73 @@ def analyze_policy_dist(
             "card_family_mass": [],
         }
 
-    top1 = legal_items[0]
-    top2 = legal_items[1] if n_legal > 1 else None
-    top1_row = int(top1["row"])
-    top1_prob = float(top1["prob"])
-    top2_row = int(top2["row"]) if top2 is not None else -1
-    top2_prob = float(top2["prob"]) if top2 is not None else 0.0
-    top3_mass = sum(float(a["prob"]) for a in legal_items[:3])
-    margin_logit = float(top1["logit"]) - float(top2["logit"]) if top2 is not None else 99.0
-    prob_ratio = (top1_prob / max(top2_prob, 1e-6)) if top2 is not None else 999.0
-    eff_branches = math.exp(min(20.0, max(0.0, entropy)))
+    # Identify killable foes from FOE table
+    killable_foes: set[int] = set()
+    foe_tbl = getattr(frame, "foe", None)
+    if foe_tbl is not None and len(foe_tbl) > 0:
+        for i in range(len(foe_tbl)):
+            if int(foe_tbl[i, int(S.FoeCol.FLAGS)]) & int(S.FoeFlag.KILL):
+                killable_foes.add(int(foe_tbl[i, int(S.FoeCol.OWNER_ROW)]))
 
-    if n_legal <= 1:
+    # Deduplicate identical semantic branches (tracking all member rows for exact logsumexp log-odds)
+    branches_map: dict[tuple[Any, ...], dict[str, Any]] = {}
+    branches_order: list[dict[str, Any]] = []
+    for item in legal_items:
+        row = int(item["row"])
+        prob = float(item["prob"])
+        logit = float(item["logit"])
+        ekey = _action_equiv_key(frame, row)
+        br = branches_map.get(ekey)
+        if br is None:
+            role = _classify_action_role(frame, row, vocab, catalog, killable_foes)
+            br = {
+                "row": row,
+                "prob": prob,
+                "logit": logit,
+                "logits": [logit],
+                "rows": [row],
+                "copies": 1,
+                "role": role,
+            }
+            branches_map[ekey] = br
+            branches_order.append(br)
+        else:
+            br["prob"] += prob
+            br["copies"] += 1
+            br["logits"].append(logit)
+            br["rows"].append(row)
+            if logit > br["logit"]:
+                br["logit"] = logit
+                br["row"] = row
+
+    for br in branches_order:
+        br["lse_logit"] = _branch_logsumexp(br["logits"])
+
+    branches_order.sort(key=lambda b: (-b["prob"], -b["lse_logit"]))
+    n_distinct = len(branches_order)
+
+    b1 = branches_order[0]
+    b2 = branches_order[1] if n_distinct > 1 else None
+    top1_row = int(b1["row"])
+    top1_prob = float(b1["prob"])
+    top1_copies = int(b1["copies"])
+    top2_row = int(b2["row"]) if b2 is not None else -1
+    top2_prob = float(b2["prob"]) if b2 is not None else 0.0
+    top2_copies = int(b2["copies"]) if b2 is not None else 0
+    top3_mass = sum(float(b["prob"]) for b in branches_order[:3])
+    # Exact semantic branch log-odds margin: logsumexp(b1) - logsumexp(b2) == ln(P(b1)/P(b2)) >= 0
+    margin_logit = float(b1["lse_logit"]) - float(b2["lse_logit"]) if b2 is not None else 99.0
+    prob_ratio = (top1_prob / max(top2_prob, 1e-6)) if b2 is not None else 999.0
+
+    # Effective strategic branches = exp(H_merged) over deduplicated semantic branches
+    h_merged = 0.0
+    for b in branches_order:
+        pb = float(b["prob"])
+        if pb > 1e-12:
+            h_merged -= pb * math.log(pb)
+    eff_branches = math.exp(min(20.0, max(0.0, h_merged)))
+
+    if n_distinct <= 1:
         conviction = "forced"
     elif margin_logit >= 2.2 or top1_prob >= 0.85:
         conviction = "locked"
@@ -583,21 +703,17 @@ def analyze_policy_dist(
     else:
         conviction = "knife_edge"
 
-    # Identify killable foes from FOE table
-    killable_foes: set[int] = set()
-    foe_tbl = getattr(frame, "foe", None)
-    if foe_tbl is not None and len(foe_tbl) > 0:
-        for i in range(len(foe_tbl)):
-            if int(foe_tbl[i, int(S.FoeCol.FLAGS)]) & int(S.FoeFlag.KILL):
-                killable_foes.add(int(foe_tbl[i, int(S.FoeCol.OWNER_ROW)]))
-
-    # Role aggregation + alternative branch discovery
-    role_acc: dict[str, dict[str, Any]] = {}
-    top_role = _classify_action_role(frame, top1_row, vocab, catalog, killable_foes)
+    # Alternative branch discovery across deduplicated branches (never a duplicate of top1_row!)
+    top_role = str(b1["role"])
     alt_branch_row = top2_row
-    alt_min_prob = max(0.12, top2_prob * 0.45)
-    found_diff_role = False
+    alt_min_prob = max(0.10, top2_prob * 0.45)
+    for br in branches_order[1:]:
+        if str(br["role"]) != top_role and float(br["prob"]) >= alt_min_prob:
+            alt_branch_row = int(br["row"])
+            break
 
+    # Role aggregation + enemy target mass + card family mass
+    role_acc: dict[str, dict[str, Any]] = {}
     acts = _tbl(frame, int(S.Table.ACTIONS))
     cards = _tbl(frame, int(S.Table.CARDS))
     creatures = _tbl(frame, int(S.Table.CREATURES))
@@ -609,9 +725,6 @@ def analyze_policy_dist(
         row = int(item["row"])
         prob = float(item["prob"])
         role = _classify_action_role(frame, row, vocab, catalog, killable_foes)
-        if not found_diff_role and row != top1_row and role != top_role and prob >= alt_min_prob:
-            alt_branch_row = row
-            found_diff_role = True
         slot = role_acc.get(role)
         if slot is None:
             role_acc[role] = {
@@ -689,13 +802,16 @@ def analyze_policy_dist(
 
     return {
         "n_legal": n_legal,
+        "n_distinct": n_distinct,
         "entropy": round(_finite(entropy), 4),
         "entropy_norm": round(_finite(entropy_norm), 4),
         "effective_branches": round(_finite(eff_branches, 1.0), 2),
         "top1_row": top1_row,
         "top1_prob": round(top1_prob, 4),
+        "top1_copies": top1_copies,
         "top2_row": top2_row,
         "top2_prob": round(top2_prob, 4),
+        "top2_copies": top2_copies,
         "top3_mass": round(top3_mass, 4),
         "margin_logit": round(_finite(margin_logit, 0.0), 3),
         "prob_ratio": round(min(999.0, _finite(prob_ratio, 1.0)), 2),
@@ -1252,9 +1368,11 @@ class PrevEvalSnapshot:
     top_row: int
     top_prob: float
     top_logit: float
+    top_equiv_key: tuple[Any, ...] = ()
     action_probs: dict[int, float] = field(default_factory=dict)
     action_logits: dict[int, float] = field(default_factory=dict)
     action_ranks: dict[int, int] = field(default_factory=dict)
+    action_equiv_keys: dict[int, tuple[Any, ...]] = field(default_factory=dict)
     action_verbs: dict[int, int] = field(default_factory=dict)
     action_is_draw: dict[int, bool] = field(default_factory=dict)
 
@@ -1269,19 +1387,48 @@ def build_prev_eval_snapshot(
     vd = resp.get("val_dist") or {}
     actions = resp.get("actions") or []
     legal_sorted = [a for a in actions if not a.get("banned")]
-    top = legal_sorted[0] if legal_sorted else {"row": -1, "prob": 0.0, "logit": 0.0}
+
+    # Merge semantically equivalent copies (e.g. two identical Defends in hand) so choosing
+    # Copy #2 grades cleanly as 'top' with merged probability & exact branch log-odds.
+    branches: dict[tuple[Any, ...], dict[str, Any]] = {}
+    branch_list: list[dict[str, Any]] = []
+    equiv_map: dict[int, tuple[Any, ...]] = {}
+    for item in legal_sorted:
+        r = int(item["row"])
+        pr = float(item["prob"])
+        lg = float(item["logit"])
+        ek = _action_equiv_key(frame, r)
+        equiv_map[r] = ek
+        br = branches.get(ek)
+        if br is None:
+            br = {"ek": ek, "row": r, "prob": pr, "best_logit": lg, "logits": [lg], "rows": [r]}
+            branches[ek] = br
+            branch_list.append(br)
+        else:
+            br["prob"] += pr
+            br["logits"].append(lg)
+            br["rows"].append(r)
+            if lg > br["best_logit"]:
+                br["best_logit"] = lg
+                br["row"] = r
+
+    for br in branch_list:
+        br["lse_logit"] = _branch_logsumexp(br["logits"])
+    branch_list.sort(key=lambda b: (-b["prob"], -b["lse_logit"]))
 
     probs_map: dict[int, float] = {}
     logits_map: dict[int, float] = {}
     ranks_map: dict[int, int] = {}
+    for rank_i, br in enumerate(branch_list, start=1):
+        for r in br["rows"]:
+            probs_map[r] = float(br["prob"])
+            logits_map[r] = float(br["lse_logit"])
+            ranks_map[r] = rank_i
+
+    top_br = branch_list[0] if branch_list else {"row": -1, "prob": 0.0, "lse_logit": 0.0, "ek": ()}
+
     verbs_map: dict[int, int] = {}
     draw_map: dict[int, bool] = {}
-
-    for rank_i, item in enumerate(legal_sorted, start=1):
-        r = int(item["row"])
-        probs_map[r] = float(item["prob"])
-        logits_map[r] = float(item["logit"])
-        ranks_map[r] = rank_i
 
     for r in range(len(acts)):
         verb = int(acts[r, int(S.ActionCol.VERB)])
@@ -1309,12 +1456,14 @@ def build_prev_eval_snapshot(
         p_collapse=float(vd.get("p_collapse", 0.0)),
         hp_pred=resp.get("hp_pred"),
         floors_pred=float(resp.get("floors_pred", 0.0)),
-        top_row=int(top["row"]),
-        top_prob=float(top["prob"]),
-        top_logit=float(top["logit"]),
+        top_row=int(top_br["row"]),
+        top_prob=float(top_br["prob"]),
+        top_logit=float(top_br["lse_logit"]),
+        top_equiv_key=tuple(top_br["ek"]),
         action_probs=probs_map,
         action_logits=logits_map,
         action_ranks=ranks_map,
+        action_equiv_keys=equiv_map,
         action_verbs=verbs_map,
         action_is_draw=draw_map,
     )
@@ -1344,11 +1493,12 @@ def compute_step_review(
     cur_hp = cur_resp.get("hp_pred")
     cur_in_combat = bool(cur_frame.gvals[int(S.G.IN_COMBAT)])
 
-    agreed = prev_action == prev.top_row
+    h_ek = prev.action_equiv_keys.get(prev_action)
+    agreed = (prev_action == prev.top_row) or (bool(prev.top_equiv_key) and h_ek == prev.top_equiv_key)
     h_prob = float(prev.action_probs.get(prev_action, 0.0))
     h_logit = float(prev.action_logits.get(prev_action, prev.top_logit))
-    h_delta_logit = h_logit - prev.top_logit
-    h_rank = int(prev.action_ranks.get(prev_action, 99))
+    h_delta_logit = 0.0 if agreed else (h_logit - prev.top_logit)
+    h_rank = 1 if agreed else int(prev.action_ranks.get(prev_action, 99))
 
     d_pwin = cur_pwin - prev.pwin
     d_val = cur_value - prev.value
@@ -1524,6 +1674,7 @@ def repack_frame(
     gvals: np.ndarray | None = None,
     tables: list[np.ndarray] | None = None,
     drop_ext_tids: set[int] | frozenset[int] = frozenset(),
+    replace_ext: Mapping[int, np.ndarray] | None = None,
     card_row_map: dict[int, int] | None = None,
     relic_row_map: dict[int, int] | None = None,
     potion_row_map: dict[int, int] | None = None,
@@ -1622,6 +1773,16 @@ def repack_frame(
             tid, nr, nc, off, h_i32 = struct.unpack_from("<5i", raw_payload, pos)
             data_len = max(0, nr) * max(0, nc) * word
             new_off = new_x0 + len(trailer_bytes) + dir_sz
+
+            if replace_ext is not None and tid in replace_ext:
+                rep_arr = np.ascontiguousarray(replace_ext[tid], dtype="<i4")
+                if rep_arr.ndim == 2 and rep_arr.shape[1] == nc:
+                    rb = rep_arr.tobytes()
+                    nh = _i32(_fnv1a32_bytes(rb))
+                    trailer_bytes.extend(struct.pack("<5i", tid, len(rep_arr), nc, new_off, nh))
+                    trailer_bytes.extend(rb)
+                    pos = off + data_len
+                    continue
 
             if tid in drop_ext_tids:
                 # Keep table entry in trailer directory with 0 rows so header N_TABLES & tokenizer stay valid!
@@ -1817,6 +1978,157 @@ def _eval_val_dist_row(model: Any, out: dict[str, np.ndarray], idx: int) -> dict
     return extract_val_dist(vl, ve, vc, float(out["value"][idx]))
 
 
+def _deck_add_card_multiset(
+    c_arr: np.ndarray,
+    card_row: np.ndarray,
+    orig_row: int,
+    cur_cmap: dict[int, int],
+) -> tuple[np.ndarray, dict[int, int]]:
+    """Add one copy of ``card_row`` to DECK following ObsEncoder.EncodeMultiset semantics (POS=-1, merged COUNT)."""
+    nc = card_row.copy()
+    nc[int(S.CardCol.ZONE)] = int(S.Zone.DECK)
+    nc[int(S.CardCol.POS)] = -1
+    nc[int(S.CardCol.COUNT)] = 1
+    nc[int(S.CardCol.LINK_ROW)] = -1
+    nc[int(S.CardCol.AUX)] = -1
+    nc[int(S.CardCol.SEL_COUNT)] = 0
+    cid = int(nc[int(S.CardCol.CARD_ID)])
+    upg = int(nc[int(S.CardCol.UPGRADE_LEVEL)])
+    enc = int(nc[int(S.CardCol.ENCHANT_ID)])
+    aff = int(nc[int(S.CardCol.AFFLICTION_ID)])
+    for i in range(len(c_arr)):
+        if (
+            int(c_arr[i, int(S.CardCol.ZONE)]) == int(S.Zone.DECK)
+            and int(c_arr[i, int(S.CardCol.CARD_ID)]) == cid
+            and int(c_arr[i, int(S.CardCol.UPGRADE_LEVEL)]) == upg
+            and int(c_arr[i, int(S.CardCol.ENCHANT_ID)]) == enc
+            and int(c_arr[i, int(S.CardCol.AFFLICTION_ID)]) == aff
+        ):
+            c_arr[i, int(S.CardCol.COUNT)] = max(1, int(c_arr[i, int(S.CardCol.COUNT)])) + 1
+            return c_arr, cur_cmap
+    new_idx = len(c_arr)
+    cur_cmap[orig_row] = new_idx
+    out = np.vstack([c_arr, nc[None, :]]) if len(c_arr) > 0 else nc[None, :]
+    return out, cur_cmap
+
+
+def _deck_upgrade_one_multiset(
+    c_arr: np.ndarray,
+    deck_idx: int,
+    catalog: Any,
+    cur_cmap: dict[int, int] | None = None,
+) -> tuple[np.ndarray, dict[int, int] | None]:
+    """Upgrade exactly ONE copy of ``c_arr[deck_idx]`` (properly splitting multiset COUNT > 1 rows)."""
+    if not (0 <= deck_idx < len(c_arr)):
+        return c_arr, cur_cmap
+    cid = int(c_arr[deck_idx, int(S.CardCol.CARD_ID)])
+    old_upg = int(c_arr[deck_idx, int(S.CardCol.UPGRADE_LEVEL)])
+    new_upg = old_upg + 1
+    enc = int(c_arr[deck_idx, int(S.CardCol.ENCHANT_ID)])
+    aff = int(c_arr[deck_idx, int(S.CardCol.AFFLICTION_ID)])
+    cnt = max(1, int(c_arr[deck_idx, int(S.CardCol.COUNT)]))
+
+    # Check if an upgraded copy already exists in DECK multiset
+    existing_upg = -1
+    for i in range(len(c_arr)):
+        if (
+            i != deck_idx
+            and int(c_arr[i, int(S.CardCol.ZONE)]) == int(S.Zone.DECK)
+            and int(c_arr[i, int(S.CardCol.CARD_ID)]) == cid
+            and int(c_arr[i, int(S.CardCol.UPGRADE_LEVEL)]) == new_upg
+            and int(c_arr[i, int(S.CardCol.ENCHANT_ID)]) == enc
+            and int(c_arr[i, int(S.CardCol.AFFLICTION_ID)]) == aff
+        ):
+            existing_upg = i
+            break
+
+    e1 = _card_catalog_entry(catalog, cid, new_upg)
+    new_cost = int(e1["energy_cost"]) if (e1 and "energy_cost" in e1 and int(e1["energy_cost"]) >= 0) else None
+
+    if cnt > 1:
+        # Split 1 copy off the un-upgraded multiset row
+        c_arr[deck_idx, int(S.CardCol.COUNT)] = cnt - 1
+        if existing_upg >= 0:
+            c_arr[existing_upg, int(S.CardCol.COUNT)] = max(1, int(c_arr[existing_upg, int(S.CardCol.COUNT)])) + 1
+            return c_arr, cur_cmap
+        up_row = c_arr[deck_idx].copy()
+        up_row[int(S.CardCol.COUNT)] = 1
+        up_row[int(S.CardCol.POS)] = -1
+        up_row[int(S.CardCol.AUX)] = -1
+        up_row[int(S.CardCol.LINK_ROW)] = -1
+        up_row[int(S.CardCol.UPGRADE_LEVEL)] = new_upg
+        if new_cost is not None:
+            up_row[int(S.CardCol.ENERGY_COST)] = new_cost
+        return np.vstack([c_arr, up_row[None, :]]), cur_cmap
+
+    # cnt == 1
+    if existing_upg >= 0:
+        c_arr[existing_upg, int(S.CardCol.COUNT)] = max(1, int(c_arr[existing_upg, int(S.CardCol.COUNT)])) + 1
+        keep = [i for i in range(len(c_arr)) if i != deck_idx]
+        idx_remap = {old_i: new_i for new_i, old_i in enumerate(keep)}
+        new_cmap = {k: idx_remap[v] for k, v in cur_cmap.items() if v in idx_remap} if cur_cmap is not None else None
+        return c_arr[keep].copy(), new_cmap
+
+    c_arr[deck_idx, int(S.CardCol.UPGRADE_LEVEL)] = new_upg
+    if new_cost is not None:
+        c_arr[deck_idx, int(S.CardCol.ENERGY_COST)] = new_cost
+    return c_arr, cur_cmap
+
+
+def _deck_remove_one_multiset(
+    c_arr: np.ndarray,
+    deck_idx: int,
+    cur_cmap: dict[int, int] | None = None,
+) -> tuple[np.ndarray, dict[int, int] | None]:
+    """Remove exactly ONE copy of ``c_arr[deck_idx]`` (decrementing COUNT > 1 instead of wiping all copies)."""
+    if not (0 <= deck_idx < len(c_arr)):
+        return c_arr, cur_cmap
+    cnt = max(1, int(c_arr[deck_idx, int(S.CardCol.COUNT)]))
+    if cnt > 1:
+        c_arr[deck_idx, int(S.CardCol.COUNT)] = cnt - 1
+        return c_arr, cur_cmap
+    keep = [i for i in range(len(c_arr)) if i != deck_idx]
+    idx_remap = {old_i: new_i for new_i, old_i in enumerate(keep)}
+    new_cmap = {k: idx_remap[v] for k, v in cur_cmap.items() if v in idx_remap} if cur_cmap is not None else None
+    out = c_arr[keep].copy() if keep else np.zeros((0, c_arr.shape[1]), dtype=np.int32)
+    return out, new_cmap
+
+
+def _finalize_post_macro_screen(
+    frame: Frame,
+    g: np.ndarray,
+    t_list: list[np.ndarray],
+    acting: int,
+) -> None:
+    """Configure post-choice macro screen: prefer in-distribution MAP with TRAVEL when reachable nodes exist."""
+    nodes = t_list[int(S.Table.MAP_NODES)]
+    reach_rows = [
+        i for i in range(len(nodes))
+        if int(nodes[i, int(S.MapNodeCol.STATE)]) == int(S.MapNodeState.REACHABLE)
+    ]
+    g[int(S.G.KIND_SUB)] = 0
+    g[int(S.G.CARD_REWARD_FLAGS)] = 0
+    g[int(S.G.REWARD_FLAGS)] = 0
+    g[int(S.G.REST_FLAGS)] = 0
+    g[int(S.G.SHOP_FLAGS)] = 0
+    g[int(S.G.EVENT_FLAGS)] = 0
+    t_list[int(S.Table.OPTIONS)] = np.zeros((0, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
+    t_list[int(S.Table.REFS)] = np.zeros((0, int(S.N_COLS[int(S.Table.REFS)])), dtype=np.int32)
+    if reach_rows:
+        g[int(S.G.KIND)] = int(S.Kind.MAP)
+        a_arr = np.zeros((len(reach_rows), int(S.N_COLS[int(S.Table.ACTIONS)])), dtype=np.int32)
+        for k, nr in enumerate(reach_rows):
+            a_arr[k, int(S.ActionCol.VERB)] = int(S.Verb.TRAVEL)
+            a_arr[k, int(S.ActionCol.SEAT)] = acting
+            a_arr[k, int(S.ActionCol.SRC_TABLE)] = int(S.Table.MAP_NODES)
+            a_arr[k, int(S.ActionCol.SRC_ROW)] = nr
+            a_arr[k, int(S.ActionCol.TGT_ROW)] = -1
+        t_list[int(S.Table.ACTIONS)] = a_arr
+    else:
+        g[int(S.G.KIND)] = int(S.Kind.REWARD)
+        t_list[int(S.Table.ACTIONS)] = _make_proceed_action_row(acting)
+
+
 def evaluate_macro_counterfactuals(
     model: Any,
     frame: Frame,
@@ -1825,15 +2137,20 @@ def evaluate_macro_counterfactuals(
     catalog: Any,
     bf16_enabled: bool,
     batch_to_fn: Callable[[dict[str, Any], torch.device], dict[str, Any]],
+    removal_rule: Any = None,
 ) -> list[dict[str, Any]]:
-    """Evaluate real post-choice counterfactual frames in ONE batched forward pass."""
+    """Evaluate real post-choice counterfactual frames in ONE batched forward pass.
+
+    Deliberately excludes Kind.MAP because jumping past a room skips that room's combat cost,
+    gold spend, rest heal, or relic reward — MAP decisions are explained instead via exact
+    ROUTE_TABLE branches + hp_budget/gold_budget/deck_core causal probes.
+    """
     kind = int(frame.kind)
     kind_sub = int(frame.kind_sub)
     if kind not in (
         int(S.Kind.CARD_REWARD),
         int(S.Kind.REST),
         int(S.Kind.SHOP),
-        int(S.Kind.MAP),
         int(S.Kind.CARD_SELECT),
     ):
         return []
@@ -1853,7 +2170,7 @@ def evaluate_macro_counterfactuals(
     base_idx = 0
 
     if kind == int(S.Kind.CARD_REWARD):
-        # Baseline = Skip (transition cleanly to post-reward REWARD screen with PROCEED)
+        # Baseline = Skip (transition cleanly to post-reward MAP / REWARD screen)
         cards = _tbl(frame, int(S.Table.CARDS))
         offer_zone = int(S.Zone.OFFER)
         keep_idx = [i for i in range(len(cards)) if int(cards[i, int(S.CardCol.ZONE)]) != offer_zone]
@@ -1862,28 +2179,15 @@ def evaluate_macro_counterfactuals(
 
         def _make_cr_post(add_offer_row: int | None) -> Frame:
             g = np.array(frame.gvals, dtype=np.int32, copy=True)
-            g[int(S.G.KIND)] = int(S.Kind.REWARD)
-            g[int(S.G.KIND_SUB)] = 0
-            g[int(S.G.CARD_REWARD_FLAGS)] = 0
-            g[int(S.G.REWARD_FLAGS)] = 0
             t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
             c_arr = base_cards.copy()
             cur_cmap = dict(cmap)
             if add_offer_row is not None and 0 <= add_offer_row < len(cards):
-                new_card = cards[add_offer_row].copy()
-                new_card[int(S.CardCol.ZONE)] = int(S.Zone.DECK)
-                new_card[int(S.CardCol.POS)] = len(c_arr)
-                new_card[int(S.CardCol.COUNT)] = max(1, int(new_card[int(S.CardCol.COUNT)]))
-                new_card[int(S.CardCol.LINK_ROW)] = -1
-                new_idx = len(c_arr)
-                cur_cmap[add_offer_row] = new_idx
-                c_arr = np.vstack([c_arr, new_card[None, :]]) if len(c_arr) > 0 else new_card[None, :]
+                c_arr, cur_cmap = _deck_add_card_multiset(c_arr, cards[add_offer_row], add_offer_row, cur_cmap)
                 if len(t_list[int(S.Table.SEATS)]) > acting:
                     t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.DECK_COUNT)] += 1
             t_list[int(S.Table.CARDS)] = c_arr
-            t_list[int(S.Table.OPTIONS)] = np.zeros((0, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
-            t_list[int(S.Table.REFS)] = np.zeros((0, int(S.N_COLS[int(S.Table.REFS)])), dtype=np.int32)
-            t_list[int(S.Table.ACTIONS)] = _make_proceed_action_row(acting)
+            _finalize_post_macro_screen(frame, g, t_list, acting)
             return repack_frame(frame, gvals=g, tables=t_list, card_row_map=cur_cmap)
 
         skip_row = -1
@@ -1928,17 +2232,18 @@ def evaluate_macro_counterfactuals(
             g[int(S.G.REST_FLAGS)] = int(S.RestFlag.CHOSEN)
             t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
             if len(t_list[int(S.Table.SEATS)]) > acting:
-                t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.HP)] = min(max_hp, max(1, new_hp))
+                clamped_hp = min(max_hp, max(1, new_hp))
+                t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.HP)] = clamped_hp
+                crow = int(t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.CREATURE_ROW)])
+                if 0 <= crow < len(t_list[int(S.Table.CREATURES)]):
+                    t_list[int(S.Table.CREATURES)][crow, int(S.CreatureCol.HP)] = clamped_hp
+            cmap_r = {i: i for i in range(len(t_list[int(S.Table.CARDS)]))}
             if upgrade_card_row is not None and 0 <= upgrade_card_row < len(t_list[int(S.Table.CARDS)]):
-                c_arr = t_list[int(S.Table.CARDS)]
-                cid = int(c_arr[upgrade_card_row, int(S.CardCol.CARD_ID)])
-                c_arr[upgrade_card_row, int(S.CardCol.UPGRADE_LEVEL)] += 1
-                e1 = _card_catalog_entry(catalog, cid, int(c_arr[upgrade_card_row, int(S.CardCol.UPGRADE_LEVEL)]))
-                if e1 and "energy_cost" in e1 and int(e1["energy_cost"]) >= 0:
-                    c_arr[upgrade_card_row, int(S.CardCol.ENERGY_COST)] = int(e1["energy_cost"])
-            t_list[int(S.Table.OPTIONS)] = np.zeros((0, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
-            t_list[int(S.Table.ACTIONS)] = _make_proceed_action_row(acting)
-            return repack_frame(frame, gvals=g, tables=t_list)
+                t_list[int(S.Table.CARDS)], cmap_r = _deck_upgrade_one_multiset(
+                    t_list[int(S.Table.CARDS)], upgrade_card_row, catalog, cmap_r
+                )
+            _finalize_post_macro_screen(frame, g, t_list, acting)
+            return repack_frame(frame, gvals=g, tables=t_list, card_row_map=cmap_r)
 
         # Baseline = no-op post-rest
         cf_frames.append(_make_rest_post(hp, None))
@@ -2016,6 +2321,7 @@ def evaluate_macro_counterfactuals(
         potions = _tbl(frame, int(S.Table.POTIONS))
         seats = _tbl(frame, int(S.Table.SEATS))
         gold = int(seats[acting, int(S.SeatCol.GOLD)]) if len(seats) > acting else 0
+        rating_map = getattr(removal_rule, "ratings", None) if removal_rule is not None else None
 
         leave_row = -1
         for ai in range(len(acts)):
@@ -2023,10 +2329,11 @@ def evaluate_macro_counterfactuals(
                 leave_row = ai
                 break
 
-        # Baseline = Leave shop now (keep current gold)
+        # Same-screen baseline = Leave shop (KIND=SHOP with all offers cleared & only PROCEED legal)
+        # Keeping KIND=SHOP across Leave and all Buy options preserves remaining shop opportunities
+        # for multi-buy budgets and eliminates cross-screen value offsets.
         def _make_shop_leave() -> Frame:
             g = np.array(frame.gvals, dtype=np.int32, copy=True)
-            g[int(S.G.KIND)] = int(S.Kind.REWARD)
             t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
             c = t_list[int(S.Table.CARDS)]
             c_keep = [i for i in range(len(c)) if int(c[i, int(S.CardCol.ZONE)]) != int(S.Zone.OFFER)]
@@ -2040,7 +2347,12 @@ def evaluate_macro_counterfactuals(
             p_keep = [i for i in range(len(p)) if int(p[i, int(S.PotionCol.ZONE)]) == int(S.ItemZone.OWNED)]
             pmap = {old: new for new, old in enumerate(p_keep)}
             t_list[int(S.Table.POTIONS)] = p[p_keep].copy() if p_keep else np.zeros((0, p.shape[1]), dtype=np.int32)
-            t_list[int(S.Table.OPTIONS)] = np.zeros((0, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
+            o = t_list[int(S.Table.OPTIONS)]
+            if len(o) > 0:
+                o[:, int(S.OptionCol.FLAGS)] &= ~(int(S.OptionFlag.STOCKED) | int(S.OptionFlag.AFFORDABLE))
+                o[:, int(S.OptionCol.PRICE)] = -1
+                o[:, int(S.OptionCol.REF_TABLE)] = -1
+                o[:, int(S.OptionCol.REF_ROW)] = -1
             t_list[int(S.Table.ACTIONS)] = _make_proceed_action_row(acting)
             return repack_frame(frame, gvals=g, tables=t_list, card_row_map=cmap, relic_row_map=rmap, potion_row_map=pmap)
 
@@ -2054,7 +2366,7 @@ def evaluate_macro_counterfactuals(
             "is_baseline": True,
         })
 
-        # Evaluate top affordable shop actions (up to 6 by policy probability)
+        # Evaluate top affordable shop actions (up to 6 by policy probability) in true stay-in-shop transition
         shop_acts = [
             int(a["row"])
             for a in actions_sorted
@@ -2070,79 +2382,135 @@ def evaluate_macro_counterfactuals(
             price = max(0, int(opts[srow, int(S.OptionCol.PRICE)]))
             if price > gold:
                 continue
+            new_gold = max(0, gold - price)
             rtbl = int(opts[srow, int(S.OptionCol.REF_TABLE)])
             rrow = int(opts[srow, int(S.OptionCol.REF_ROW)])
 
             g = np.array(frame.gvals, dtype=np.int32, copy=True)
-            g[int(S.G.KIND)] = int(S.Kind.REWARD)
             t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
             if len(t_list[int(S.Table.SEATS)]) > acting:
-                t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.GOLD)] = max(0, gold - price)
+                t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.GOLD)] = new_gold
 
             c = t_list[int(S.Table.CARDS)]
             r = t_list[int(S.Table.RELICS)]
             p = t_list[int(S.Table.POTIONS)]
-            c_keep = [i for i in range(len(c)) if int(c[i, int(S.CardCol.ZONE)]) != int(S.Zone.OFFER)]
-            r_keep = [i for i in range(len(r)) if int(r[i, int(S.RelicCol.ZONE)]) == int(S.ItemZone.OWNED)]
-            p_keep = [i for i in range(len(p)) if int(p[i, int(S.PotionCol.ZONE)]) == int(S.ItemZone.OWNED)]
+            o = t_list[int(S.Table.OPTIONS)]
+            cmap: dict[int, int] | None = {i: i for i in range(len(c))}
+            rmap: dict[int, int] | None = {i: i for i in range(len(r))}
+            pmap: dict[int, int] | None = {i: i for i in range(len(p))}
+            new_c = c
+            new_r = r
+            new_p = p
 
             item_name = "Shop Item"
             item_kind = "shop_other"
             if rtbl == int(S.Table.CARDS) and 0 <= rrow < len(c):
-                c_keep.append(rrow)
-                cid = int(c[rrow, int(S.CardCol.CARD_ID)])
-                item_name = _pretty_id(_vocab_name(vocab, "card", cid))
+                bought_card = c[rrow].copy()
+                cid = int(bought_card[int(S.CardCol.CARD_ID)])
+                upg = int(bought_card[int(S.CardCol.UPGRADE_LEVEL)])
+                item_name = _pretty_id(_vocab_name(vocab, "card", cid)) + ("+" if upg > 0 else "")
                 item_kind = "shop_card"
+                keep_c = [i for i in range(len(c)) if i != rrow]
+                cmap = {old: new for new, old in enumerate(keep_c)}
+                new_c = c[keep_c].copy() if keep_c else np.zeros((0, c.shape[1]), dtype=np.int32)
+                new_c, cmap = _deck_add_card_multiset(new_c, bought_card, rrow, cmap)
                 if len(t_list[int(S.Table.SEATS)]) > acting:
                     t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.DECK_COUNT)] += 1
             elif rtbl == int(S.Table.RELICS) and 0 <= rrow < len(r):
-                r_keep.append(rrow)
-                rid = int(r[rrow, int(S.RelicCol.RELIC_ID)])
+                n_owned_r = sum(1 for i in range(len(r)) if int(r[i, int(S.RelicCol.ZONE)]) == int(S.ItemZone.OWNED))
+                new_r[rrow, int(S.RelicCol.ZONE)] = int(S.ItemZone.OWNED)
+                new_r[rrow, int(S.RelicCol.POS)] = n_owned_r
+                new_r[rrow, int(S.RelicCol.COUNTER)] = -1
+                rid = int(new_r[rrow, int(S.RelicCol.RELIC_ID)])
                 item_name = _pretty_id(_vocab_name(vocab, "relic", rid))
                 item_kind = "shop_relic"
             elif rtbl == int(S.Table.POTIONS) and 0 <= rrow < len(p):
-                p_keep.append(rrow)
-                pid = int(p[rrow, int(S.PotionCol.POTION_ID)])
+                n_owned_p = sum(1 for i in range(len(p)) if int(p[i, int(S.PotionCol.ZONE)]) == int(S.ItemZone.OWNED))
+                new_p[rrow, int(S.PotionCol.ZONE)] = int(S.ItemZone.OWNED)
+                new_p[rrow, int(S.PotionCol.POS)] = n_owned_p
+                pid = int(new_p[rrow, int(S.PotionCol.POTION_ID)])
                 item_name = _pretty_id(_vocab_name(vocab, "potion", pid))
                 item_kind = "shop_potion"
             else:
-                # Card removal: drop one basic Strike (or lowest-rated basic card) from deck
-                rem_idx = -1
-                for di in c_keep:
-                    if int(c[di, int(S.CardCol.ZONE)]) == int(S.Zone.DECK):
-                        e0 = _card_catalog_entry(catalog, int(c[di, int(S.CardCol.CARD_ID)]), int(c[di, int(S.CardCol.UPGRADE_LEVEL)]))
-                        if e0 and bool(e0.get("is_basic_strike_or_defend", False)):
-                            rem_idx = di
-                            if str(e0.get("type", "")) == "Attack":
-                                break
-                if rem_idx >= 0:
-                    c_keep.remove(rem_idx)
+                # Card removal: pick highest-priority removal target (Curse -> lowest removal_rule rating -> basic Strike/Defend)
+                # and decrement ONLY ONE COPY from multiset DECK!
+                best_rem_idx = -1
+                best_rem_score = (99, 999.0)
+                for di in range(len(new_c)):
+                    if int(new_c[di, int(S.CardCol.ZONE)]) != int(S.Zone.DECK):
+                        continue
+                    cid = int(new_c[di, int(S.CardCol.CARD_ID)])
+                    upg = int(new_c[di, int(S.CardCol.UPGRADE_LEVEL)])
+                    e0 = _card_catalog_entry(catalog, cid, upg)
+                    ctype = str(e0.get("type", "")) if e0 else ""
+                    is_basic = bool(e0.get("is_basic_strike_or_defend", False)) if e0 else False
+                    if ctype == "Curse":
+                        sc = (0, -10.0)
+                    elif isinstance(rating_map, dict) and cid in rating_map:
+                        sc = (1, float(rating_map[cid]) + (0.5 if upg > 0 else 0.0))
+                    elif is_basic and ctype == "Attack":
+                        sc = (2, 0.0 + (0.5 if upg > 0 else 0.0))
+                    elif is_basic:
+                        sc = (3, 1.0 + (0.5 if upg > 0 else 0.0))
+                    else:
+                        continue
+                    if sc < best_rem_score:
+                        best_rem_score = sc
+                        best_rem_idx = di
+                if best_rem_idx >= 0:
+                    rem_cid = int(new_c[best_rem_idx, int(S.CardCol.CARD_ID)])
+                    rem_nm = _pretty_id(_vocab_name(vocab, "card", rem_cid))
+                    new_c, cmap = _deck_remove_one_multiset(new_c, best_rem_idx, cmap)
                     if len(t_list[int(S.Table.SEATS)]) > acting:
                         t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.DECK_COUNT)] = max(
                             0, int(t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.DECK_COUNT)]) - 1
                         )
-                item_name = "Card Removal"
+                    item_name = f"Remove {rem_nm}" if rem_nm else "Card Removal"
+                else:
+                    item_name = "Card Removal"
                 item_kind = "shop_remove"
 
-            cmap = {old: new for new, old in enumerate(c_keep)}
-            rmap = {old: new for new, old in enumerate(r_keep)}
-            pmap = {old: new for new, old in enumerate(p_keep)}
-            new_c = c[c_keep].copy() if c_keep else np.zeros((0, c.shape[1]), dtype=np.int32)
-            if item_kind == "shop_card" and len(new_c) > 0:
-                new_c[-1, int(S.CardCol.ZONE)] = int(S.Zone.DECK)
-                new_c[-1, int(S.CardCol.COUNT)] = max(1, int(new_c[-1, int(S.CardCol.COUNT)]))
-            new_r = r[r_keep].copy() if r_keep else np.zeros((0, r.shape[1]), dtype=np.int32)
-            if item_kind == "shop_relic" and len(new_r) > 0:
-                new_r[-1, int(S.RelicCol.ZONE)] = int(S.ItemZone.OWNED)
-            new_p = p[p_keep].copy() if p_keep else np.zeros((0, p.shape[1]), dtype=np.int32)
-            if item_kind == "shop_potion" and len(new_p) > 0:
-                new_p[-1, int(S.PotionCol.ZONE)] = int(S.ItemZone.OWNED)
+            # Remap remaining OPTIONS card refs if CARDS table shrank
+            if cmap is not None:
+                for oi in range(len(o)):
+                    if oi != srow and int(o[oi, int(S.OptionCol.REF_TABLE)]) == int(S.Table.CARDS):
+                        old_ref = int(o[oi, int(S.OptionCol.REF_ROW)])
+                        o[oi, int(S.OptionCol.REF_ROW)] = cmap.get(old_ref, -1)
+
+            # Mark bought option sold out and refresh remaining options' AFFORDABLE flag & legal actions
+            o[srow, int(S.OptionCol.FLAGS)] &= ~(int(S.OptionFlag.STOCKED) | int(S.OptionFlag.AFFORDABLE))
+            o[srow, int(S.OptionCol.PRICE)] = -1
+            o[srow, int(S.OptionCol.REF_TABLE)] = -1
+            o[srow, int(S.OptionCol.REF_ROW)] = -1
+            rem_opt_rows: list[int] = []
+            for oi in range(len(o)):
+                fl = int(o[oi, int(S.OptionCol.FLAGS)])
+                pr = int(o[oi, int(S.OptionCol.PRICE)])
+                if fl & int(S.OptionFlag.STOCKED):
+                    if pr >= 0 and pr <= new_gold:
+                        o[oi, int(S.OptionCol.FLAGS)] = fl | int(S.OptionFlag.AFFORDABLE)
+                        if not (fl & int(S.OptionFlag.LOCKED)):
+                            rem_opt_rows.append(oi)
+                    else:
+                        o[oi, int(S.OptionCol.FLAGS)] = fl & ~int(S.OptionFlag.AFFORDABLE)
+
+            a_arr = np.zeros((len(rem_opt_rows) + 1, int(S.N_COLS[int(S.Table.ACTIONS)])), dtype=np.int32)
+            for k_o, oi in enumerate(rem_opt_rows):
+                a_arr[k_o, int(S.ActionCol.VERB)] = int(S.Verb.CHOOSE_OPTION)
+                a_arr[k_o, int(S.ActionCol.SEAT)] = acting
+                a_arr[k_o, int(S.ActionCol.SRC_TABLE)] = int(S.Table.OPTIONS)
+                a_arr[k_o, int(S.ActionCol.SRC_ROW)] = oi
+                a_arr[k_o, int(S.ActionCol.TGT_ROW)] = -1
+            a_arr[-1, int(S.ActionCol.VERB)] = int(S.Verb.PROCEED)
+            a_arr[-1, int(S.ActionCol.SEAT)] = acting
+            a_arr[-1, int(S.ActionCol.SRC_TABLE)] = -1
+            a_arr[-1, int(S.ActionCol.SRC_ROW)] = -1
+            a_arr[-1, int(S.ActionCol.TGT_ROW)] = -1
 
             t_list[int(S.Table.CARDS)] = new_c
             t_list[int(S.Table.RELICS)] = new_r
             t_list[int(S.Table.POTIONS)] = new_p
-            t_list[int(S.Table.OPTIONS)] = np.zeros((0, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
-            t_list[int(S.Table.ACTIONS)] = _make_proceed_action_row(acting)
+            t_list[int(S.Table.ACTIONS)] = a_arr
             cf_frames.append(repack_frame(frame, gvals=g, tables=t_list, card_row_map=cmap, relic_row_map=rmap, potion_row_map=pmap))
             cf_meta.append({
                 "row": ai,
@@ -2153,91 +2521,64 @@ def evaluate_macro_counterfactuals(
                 "is_baseline": False,
             })
 
-    elif kind == int(S.Kind.MAP):
-        nodes = _tbl(frame, int(S.Table.MAP_NODES))
-        travel_acts = [
-            int(a["row"])
-            for a in actions_sorted
-            if not a.get("banned")
-            and 0 <= int(a["row"]) < len(acts)
-            and int(acts[int(a["row"]), int(S.ActionCol.VERB)]) == int(S.Verb.TRAVEL)
-        ][:5]
-        if len(travel_acts) >= 2:
-            for idx_m, ai in enumerate(travel_acts):
-                nrow = int(acts[ai, int(S.ActionCol.SRC_ROW)])
-                if not (0 <= nrow < len(nodes)):
-                    continue
-                g = np.array(frame.gvals, dtype=np.int32, copy=True)
-                g[int(S.G.CUR_ROW)] = int(nodes[nrow, int(S.MapNodeCol.ROW)])
-                g[int(S.G.CUR_COL)] = int(nodes[nrow, int(S.MapNodeCol.COL)])
-                g[int(S.G.TOTAL_FLOOR)] = int(g[int(S.G.TOTAL_FLOOR)]) + 1
-                t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
-                mn = t_list[int(S.Table.MAP_NODES)]
-                for ni in range(len(mn)):
-                    if int(mn[ni, int(S.MapNodeCol.STATE)]) == int(S.MapNodeState.CURRENT):
-                        mn[ni, int(S.MapNodeCol.STATE)] = int(S.MapNodeState.VISITED)
-                    elif int(mn[ni, int(S.MapNodeCol.STATE)]) == int(S.MapNodeState.REACHABLE):
-                        mn[ni, int(S.MapNodeCol.STATE)] = int(S.MapNodeState.NORMAL)
-                mn[nrow, int(S.MapNodeCol.STATE)] = int(S.MapNodeState.CURRENT)
-                t_list[int(S.Table.ACTIONS)] = _make_proceed_action_row(acting)
-                pt = _vocab_name(vocab, "enum:MapPointType", int(nodes[nrow, int(S.MapNodeCol.POINT_TYPE)]))
-                cf_frames.append(repack_frame(frame, gvals=g, tables=t_list))
-                cf_meta.append({
-                    "row": ai,
-                    "kind": "map_node",
-                    "name": f"{pt} (r{int(nodes[nrow, int(S.MapNodeCol.ROW)])},c{int(nodes[nrow, int(S.MapNodeCol.COL)])})",
-                    "policy_prob": round(prob_by_row.get(ai, 0.0), 4),
-                    "is_baseline": idx_m == 0,
-                })
-
     elif kind == int(S.Kind.CARD_SELECT):
         cards = _tbl(frame, int(S.Table.CARDS))
-        sel_acts = [
-            int(a["row"])
-            for a in actions_sorted
-            if not a.get("banned")
-            and 0 <= int(a["row"]) < len(acts)
-            and int(acts[int(a["row"]), int(S.ActionCol.VERB)]) == int(S.Verb.SELECT_CARD)
-            and int(acts[int(a["row"]), int(S.ActionCol.SRC_TABLE)]) == int(S.Table.CARDS)
-        ][:5]
+        # Deduplicate equivalent candidate cards in CARD_SELECT and sum merged probability across copies
+        ekey_probs: dict[tuple[Any, ...], float] = {}
+        seen_sel_keys: set[tuple[Any, ...]] = set()
+        sel_acts: list[tuple[int, tuple[Any, ...]]] = []
+        for a in actions_sorted:
+            if a.get("banned"):
+                continue
+            r_i = int(a["row"])
+            if not (0 <= r_i < len(acts)):
+                continue
+            if int(acts[r_i, int(S.ActionCol.VERB)]) != int(S.Verb.SELECT_CARD):
+                continue
+            if int(acts[r_i, int(S.ActionCol.SRC_TABLE)]) != int(S.Table.CARDS):
+                continue
+            ek = _action_equiv_key(frame, r_i)
+            ekey_probs[ek] = ekey_probs.get(ek, 0.0) + float(a["prob"])
+            if ek not in seen_sel_keys:
+                seen_sel_keys.add(ek)
+                sel_acts.append((r_i, ek))
+        sel_acts.sort(key=lambda pair: -ekey_probs.get(pair[1], 0.0))
+        sel_acts = sel_acts[:5]
+
         if len(sel_acts) >= 2:
-            # Neutral post-select baseline (current deck unchanged on post-reward PROCEED screen)
             def _make_cs_post(mut_row: int | None) -> Frame:
                 g = np.array(frame.gvals, dtype=np.int32, copy=True)
-                g[int(S.G.KIND)] = int(S.Kind.REWARD)
-                g[int(S.G.KIND_SUB)] = 0
                 t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
                 c = t_list[int(S.Table.CARDS)]
                 deck_keep = [i for i in range(len(c)) if int(c[i, int(S.CardCol.ZONE)]) == int(S.Zone.DECK)]
+                cmap_cs: dict[int, int] | None = {old: new for new, old in enumerate(deck_keep)}
+                new_c = c[deck_keep].copy() if deck_keep else np.zeros((0, c.shape[1]), dtype=np.int32)
                 if mut_row is not None and 0 <= mut_row < len(c):
                     target_cid = int(c[mut_row, int(S.CardCol.CARD_ID)])
                     target_upg = int(c[mut_row, int(S.CardCol.UPGRADE_LEVEL)])
-                    # Match either direct DECK row or equivalent (card_id, upgrade) in DECK
-                    deck_match = mut_row if mut_row in deck_keep else next(
-                        (di for di in deck_keep if int(c[di, int(S.CardCol.CARD_ID)]) == target_cid and int(c[di, int(S.CardCol.UPGRADE_LEVEL)]) == target_upg),
-                        -1,
-                    )
+                    # Match either direct mapped DECK row or equivalent (card_id, upgrade) in DECK
+                    deck_match = cmap_cs.get(mut_row, -1)
+                    if deck_match < 0:
+                        deck_match = next(
+                            (
+                                di for di in range(len(new_c))
+                                if int(new_c[di, int(S.CardCol.CARD_ID)]) == target_cid
+                                and int(new_c[di, int(S.CardCol.UPGRADE_LEVEL)]) == target_upg
+                            ),
+                            -1,
+                        )
                     if deck_match >= 0:
                         if kind_sub == int(S.CardSelectSub.DECK_UPGRADE):
-                            c[deck_match, int(S.CardCol.UPGRADE_LEVEL)] += 1
-                            e1 = _card_catalog_entry(catalog, target_cid, int(c[deck_match, int(S.CardCol.UPGRADE_LEVEL)]))
-                            if e1 and "energy_cost" in e1 and int(e1["energy_cost"]) >= 0:
-                                c[deck_match, int(S.CardCol.ENERGY_COST)] = int(e1["energy_cost"])
+                            new_c, cmap_cs = _deck_upgrade_one_multiset(new_c, deck_match, catalog, cmap_cs)
                         elif kind_sub == int(S.CardSelectSub.DECK_REMOVAL):
-                            cnt = int(c[deck_match, int(S.CardCol.COUNT)])
-                            if cnt > 1:
-                                c[deck_match, int(S.CardCol.COUNT)] = cnt - 1
-                            else:
-                                deck_keep.remove(deck_match)
+                            new_c, cmap_cs = _deck_remove_one_multiset(new_c, deck_match, cmap_cs)
                             if len(t_list[int(S.Table.SEATS)]) > acting:
                                 t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.DECK_COUNT)] = max(
                                     0, int(t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.DECK_COUNT)]) - 1
                                 )
-                cmap = {old: new for new, old in enumerate(deck_keep)}
-                t_list[int(S.Table.CARDS)] = c[deck_keep].copy() if deck_keep else np.zeros((0, c.shape[1]), dtype=np.int32)
-                t_list[int(S.Table.OPTIONS)] = np.zeros((0, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
-                t_list[int(S.Table.ACTIONS)] = _make_proceed_action_row(acting)
-                return repack_frame(frame, gvals=g, tables=t_list, card_row_map=cmap)
+                t_list[int(S.Table.CARDS)] = new_c
+                _finalize_post_macro_screen(frame, g, t_list, acting)
+                return repack_frame(frame, gvals=g, tables=t_list, card_row_map=cmap_cs)
 
             cf_frames.append(_make_cs_post(None))
             cf_meta.append({
@@ -2249,7 +2590,7 @@ def evaluate_macro_counterfactuals(
             })
             verb_tag = "Upgrade" if kind_sub == int(S.CardSelectSub.DECK_UPGRADE) else "Remove"
             ckind = "deck_upgrade" if kind_sub == int(S.CardSelectSub.DECK_UPGRADE) else "deck_removal"
-            for ai in sel_acts:
+            for ai, ek in sel_acts:
                 srow = int(acts[ai, int(S.ActionCol.SRC_ROW)])
                 if 0 <= srow < len(cards):
                     cid = int(cards[srow, int(S.CardCol.CARD_ID)])
@@ -2259,7 +2600,7 @@ def evaluate_macro_counterfactuals(
                         "row": ai,
                         "kind": ckind,
                         "name": f"{verb_tag} {nm}",
-                        "policy_prob": round(prob_by_row.get(ai, 0.0), 4),
+                        "policy_prob": round(ekey_probs.get(ek, prob_by_row.get(ai, 0.0)), 4),
                         "is_baseline": False,
                     })
 
@@ -2321,9 +2662,12 @@ def evaluate_macro_counterfactuals(
 
 
 _CAUSAL_GROUPS = (
+    ("block_pressure", "本回合承伤缺口压力", "This-Turn Damage Deficit"),
+    ("energy_bottleneck", "本回合费用瓶颈(+1费测试)", "Energy Bottleneck (+1E Probe)"),
     ("current_intents", "敌方本回合公开意图", "Current Enemy Intents"),
     ("forecast", "未来1-2回合敌人意图预报", "Upcoming Enemy Forecast"),
     ("hp_budget", "当前血线生存压力", "Current HP Survival Pressure"),
+    ("gold_budget", "当前金币预算约束", "Gold Budget Constraint"),
     ("deck_core", "现有牌组核心组件协同", "Deck Core Synergy"),
     ("draw_pile", "抽牌堆结构与防攻比例", "Draw Pile Forecast"),
     ("discard_exhaust", "弃牌/消耗堆与洗牌周期", "Discard/Exhaust Cycle"),
@@ -2335,24 +2679,39 @@ _CAUSAL_GROUPS = (
 )
 
 
+_SRC_TBL_TO_ENT = {
+    int(S.Table.CARDS): int(Ent.CARD),
+    int(S.Table.CREATURES): int(Ent.CREATURE),
+    int(S.Table.RELICS): int(Ent.RELIC),
+    int(S.Table.POTIONS): int(Ent.POTION),
+    int(S.Table.ORBS): int(Ent.ORB),
+    int(S.Table.MAP_NODES): int(Ent.MAP_NODE),
+    int(S.Table.OPTIONS): int(Ent.OPTION),
+}
+
+
 def _extract_attention_entities(
     frame: Frame,
     enc_sample: Any,
     attn_matrix: np.ndarray | None,
     top_row: int,
+    alt_row: int,
     vocab: Any,
-) -> list[dict[str, Any]]:
-    """Map last-layer transformer attention from GLOBAL token to concrete game entities."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Map last-layer transformer attention to concrete entities:
+    1) global_items: what GLOBAL+DECISION attends to (drives board valuation V/PWin)
+    2) action_items: what Top-1's source token specifically (or contrastively vs Alt) attends to
+    """
     if attn_matrix is None or attn_matrix.ndim != 2:
-        return []
+        return [], []
     n_tok = int(enc_sample.counts[0])
     if n_tok <= 2 or attn_matrix.shape[0] < n_tok:
-        return []
+        return [], []
 
     types = enc_sample.types[:n_tok]
-    # Combine GLOBAL (row 0) attention (70%) + DECISION (row 1) attention (30%)
-    w = 0.7 * attn_matrix[0, :n_tok] + 0.3 * attn_matrix[1, :n_tok]
+    w_glob = 0.7 * attn_matrix[0, :n_tok] + 0.3 * attn_matrix[1, :n_tok]
 
+    acts = _tbl(frame, int(S.Table.ACTIONS))
     cards = _tbl(frame, int(S.Table.CARDS))
     creatures = _tbl(frame, int(S.Table.CREATURES))
     relics = _tbl(frame, int(S.Table.RELICS))
@@ -2362,7 +2721,8 @@ def _extract_attention_entities(
     orbs = _tbl(frame, int(S.Table.ORBS))
 
     ent_counters: dict[int, int] = {}
-    items: list[dict[str, Any]] = []
+    tok_lookup: dict[tuple[int, int], int] = {}
+    tok_meta: dict[int, tuple[str, str]] = {}
     zone_zh = {
         int(S.Zone.HAND): "手牌",
         int(S.Zone.DRAW): "抽牌堆",
@@ -2377,9 +2737,7 @@ def _extract_attention_entities(
         et = int(types[ti])
         row_idx = ent_counters.get(et, 0)
         ent_counters[et] = row_idx + 1
-        score = float(w[ti])
-        if score < 0.01:
-            continue
+        tok_lookup[(et, row_idx)] = ti
 
         kind_str = ""
         name = ""
@@ -2430,13 +2788,84 @@ def _extract_attention_entities(
             elif okind == int(S.OptionKind.EVENT_OPTION):
                 name = _pretty_id(_vocab_name(vocab, "event_option", key_id)) or f"Event#{row_idx}"
             else:
-                name = _pretty_id(_vocab_name(vocab, "shop_entry", key_id)) or f"Option#{row_idx}"
+                name = _pretty_id(_vocab_name(vocab, "shop_section", key_id)) or f"Option#{row_idx}"
 
         if name:
-            items.append({"kind": kind_str, "name": name, "weight": round(score, 4)})
+            tok_meta[ti] = (kind_str, name)
 
-    items.sort(key=lambda x: -x["weight"])
-    return items[:6]
+    global_acc: dict[tuple[str, str], float] = {}
+    for ti, (kind_str, name) in tok_meta.items():
+        score = float(w_glob[ti])
+        if score >= 0.008:
+            k = (kind_str, name)
+            global_acc[k] = global_acc.get(k, 0.0) + score
+    global_items: list[dict[str, Any]] = [
+        {"kind": k[0], "name": k[1], "weight": round(w, 4)}
+        for k, w in global_acc.items()
+        if w >= 0.01
+    ]
+    global_items.sort(key=lambda x: -x["weight"])
+
+    # Action-specific / contrastive attention from Top-1's source token
+    def _act_src_tok(arow: int) -> int:
+        if not (0 <= arow < len(acts)):
+            return -1
+        stbl = int(acts[arow, int(S.ActionCol.SRC_TABLE)])
+        srow = int(acts[arow, int(S.ActionCol.SRC_ROW)])
+        ent = _SRC_TBL_TO_ENT.get(stbl, -1)
+        if ent < 0 or srow < 0:
+            return -1
+        return tok_lookup.get((ent, srow), -1)
+
+    ti_top = _act_src_tok(top_row)
+    ti_alt = _act_src_tok(alt_row)
+    action_items: list[dict[str, Any]] = []
+    if 2 <= ti_top < n_tok:
+        w_top = attn_matrix[ti_top, :n_tok]
+        if 2 <= ti_alt < n_tok and ti_alt != ti_top:
+            w_alt = attn_matrix[ti_alt, :n_tok]
+            c_acc: dict[tuple[str, str], list[float]] = {}
+            for ti, (kind_str, name) in tok_meta.items():
+                if ti in (ti_top, ti_alt):
+                    continue
+                wt = float(w_top[ti])
+                diff = wt - float(w_alt[ti])
+                if wt >= 0.015 and diff >= 0.008:
+                    k = (kind_str, name)
+                    prev = c_acc.get(k)
+                    if prev is None:
+                        c_acc[k] = [wt, diff]
+                    else:
+                        prev[0] += wt
+                        prev[1] += diff
+            action_items = [
+                {
+                    "kind": k[0],
+                    "name": k[1],
+                    "weight": round(v[0], 4),
+                    "delta": round(v[1], 4),
+                    "mode": "contrastive",
+                }
+                for k, v in c_acc.items()
+            ]
+            action_items.sort(key=lambda x: -x["delta"])
+        if not action_items:
+            s_acc: dict[tuple[str, str], float] = {}
+            for ti, (kind_str, name) in tok_meta.items():
+                if ti == ti_top:
+                    continue
+                wt = float(w_top[ti])
+                if wt >= 0.015:
+                    k = (kind_str, name)
+                    s_acc[k] = s_acc.get(k, 0.0) + wt
+            action_items = [
+                {"kind": k[0], "name": k[1], "weight": round(w, 4), "mode": "source"}
+                for k, w in s_acc.items()
+                if w >= 0.02
+            ]
+            action_items.sort(key=lambda x: -x["weight"])
+
+    return global_items[:6], action_items[:4]
 
 
 def evaluate_causal_attribution(
@@ -2448,10 +2877,10 @@ def evaluate_causal_attribution(
     catalog: Any,
     bf16_enabled: bool,
     batch_to_fn: Callable[[dict[str, Any], torch.device], dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Run batched semantic-group causal occlusion + last-layer attention extraction."""
     if top_row < 0 or alt_row < 0 or top_row == alt_row or frame.n_actions < 2:
-        return [], []
+        return [], [], []
 
     acts = _tbl(frame, int(S.Table.ACTIONS))
     cards = _tbl(frame, int(S.Table.CARDS))
@@ -2463,11 +2892,20 @@ def evaluate_causal_attribution(
     seats = _tbl(frame, int(S.Table.SEATS))
     acting = max(0, int(frame.gvals[int(S.G.ACTING_SEAT)]))
 
-    # Never drop a table directly referenced as SRC_TABLE (or via OPTIONS.REF_TABLE) by top_row or alt_row!
+    # Resolve all semantically equivalent rows belonging to top_row's branch and alt_row's branch
+    # so multi-copy cards (e.g. 2 identical Defends) use exact branch log-odds (logsumexp) and
+    # never drop sibling copies during other_hand ablation.
+    top_ek = _action_equiv_key(frame, top_row)
+    alt_ek = _action_equiv_key(frame, alt_row)
+    top_rows = [r for r in range(len(acts)) if _action_equiv_key(frame, r) == top_ek] or [top_row]
+    alt_rows = [r for r in range(len(acts)) if _action_equiv_key(frame, r) == alt_ek] or [alt_row]
+    protected_act_rows = set(top_rows) | set(alt_rows)
+
+    # Never drop a table directly referenced as SRC_TABLE (or via OPTIONS.REF_TABLE) by top_rows or alt_rows!
     opts = _tbl(frame, int(S.Table.OPTIONS))
     protected_tables: set[int] = set()
     protected_card_rows: set[int] = set()
-    for r in (top_row, alt_row):
+    for r in protected_act_rows:
         if 0 <= r < len(acts):
             st = int(acts[r, int(S.ActionCol.SRC_TABLE)])
             sr = int(acts[r, int(S.ActionCol.SRC_ROW)])
@@ -2484,7 +2922,7 @@ def evaluate_causal_attribution(
                     protected_card_rows.add(rr)
 
     occ_frames: list[Frame] = [frame]
-    occ_specs: list[tuple[str, str, str]] = []
+    occ_specs: list[tuple[str, str, str, str]] = []  # (gid, l_zh, l_en, probe_mode)
 
     def _remap_actions_for_cards(t_list: list[np.ndarray], cmap: dict[int, int]) -> bool:
         a = t_list[int(S.Table.ACTIONS)]
@@ -2494,22 +2932,68 @@ def evaluate_causal_attribution(
                 old_r = int(a[i, int(S.ActionCol.SRC_ROW)])
                 if old_r in cmap:
                     a[i, int(S.ActionCol.SRC_ROW)] = cmap[old_r]
-                elif i in (top_row, alt_row):
+                elif i in protected_act_rows:
                     return False
                 else:
-                    # Point non-target action safely to first card or mark invalid
+                    # Point non-target action safely to invalid
                     a[i, int(S.ActionCol.SRC_TABLE)] = -1
                     a[i, int(S.ActionCol.SRC_ROW)] = -1
         return True
 
     for gid, l_zh, l_en in _CAUSAL_GROUPS:
-        if gid == "current_intents":
+        if gid == "block_pressure":
+            if not bool(frame.gvals[int(S.G.IN_COMBAT)]) or len(seats) <= acting:
+                continue
+            turn_tbl = getattr(frame, "turn", None)
+            if turn_tbl is None or len(turn_tbl) == 0:
+                continue
+            t_idx = 0
+            for ti_r in range(len(turn_tbl)):
+                if int(turn_tbl[ti_r, int(S.TurnCol.OWNER_ROW)]) == acting:
+                    t_idx = ti_r
+                    break
+            inc_dmg = int(turn_tbl[t_idx, int(S.TurnCol.INCOMING)])
+            hp_loss_now = int(turn_tbl[t_idx, int(S.TurnCol.HP_LOSS_NOW)])
+            if inc_dmg <= 0 or hp_loss_now <= 0:
+                continue
+            t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
+            cur_blk = int(t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.BLOCK)])
+            new_blk = max(cur_blk, inc_dmg)
+            t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.BLOCK)] = new_blk
+            cre = t_list[int(S.Table.CREATURES)]
+            crow = int(seats[acting, int(S.SeatCol.CREATURE_ROW)])
+            if 0 <= crow < len(cre):
+                cre[crow, int(S.CreatureCol.BLOCK)] = new_blk
+            t_rep = np.asarray(turn_tbl, dtype=np.int32).copy()
+            t_rep[t_idx, int(S.TurnCol.BLOCK)] = new_blk
+            t_rep[t_idx, int(S.TurnCol.END_BLOCK)] = max(new_blk, int(t_rep[t_idx, int(S.TurnCol.END_BLOCK)]))
+            t_rep[t_idx, int(S.TurnCol.END_LOSS)] = 0
+            t_rep[t_idx, int(S.TurnCol.HP_LOSS_NOW)] = 0
+            t_rep[t_idx, int(S.TurnCol.HP_LOSS_MIN)] = 0
+            t_rep[t_idx, int(S.TurnCol.BLOCK_REACHABLE)] = max(new_blk, int(t_rep[t_idx, int(S.TurnCol.BLOCK_REACHABLE)]))
+            t_rep[t_idx, int(S.TurnCol.FLAGS)] &= ~(int(S.TurnFlag.LETHAL_NOW) | int(S.TurnFlag.LETHAL_UNAVOIDABLE))
+            occ_frames.append(repack_frame(frame, tables=t_list, replace_ext={int(S.TURN_TABLE): t_rep}))
+            occ_specs.append((gid, l_zh, l_en, "full_block"))
+
+        elif gid == "energy_bottleneck":
+            if not bool(frame.gvals[int(S.G.IN_COMBAT)]) or len(seats) <= acting:
+                continue
+            cur_e = int(seats[acting, int(S.SeatCol.ENERGY)])
+            max_e = int(seats[acting, int(S.SeatCol.MAX_ENERGY)])
+            if max_e <= 0 or cur_e < 0:
+                continue
+            t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
+            t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.ENERGY)] = cur_e + 1
+            occ_frames.append(repack_frame(frame, tables=t_list))
+            occ_specs.append((gid, l_zh, l_en, "plus_energy"))
+
+        elif gid == "current_intents":
             if not bool(frame.gvals[int(S.G.IN_COMBAT)]) or len(intents) == 0:
                 continue
             t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
             t_list[int(S.Table.INTENTS)] = np.zeros((0, intents.shape[1]), dtype=np.int32)
             occ_frames.append(repack_frame(frame, tables=t_list, drop_ext_tids={int(S.TURN_TABLE)}))
-            occ_specs.append((gid, l_zh, l_en))
+            occ_specs.append((gid, l_zh, l_en, "occlude"))
 
         elif gid == "hp_budget":
             if len(seats) <= acting:
@@ -2526,7 +3010,23 @@ def evaluate_causal_attribution(
             if 0 <= crow < len(cre):
                 cre[crow, int(S.CreatureCol.HP)] = max_hp
             occ_frames.append(repack_frame(frame, tables=t_list))
-            occ_specs.append((gid, l_zh, l_en))
+            occ_specs.append((gid, l_zh, l_en, "full_hp"))
+
+        elif gid == "gold_budget":
+            if len(seats) <= acting:
+                continue
+            cur_gold = int(seats[acting, int(S.SeatCol.GOLD)])
+            kind_i = int(frame.kind)
+            if kind_i == int(S.Kind.MAP) and cur_gold >= 75:
+                t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
+                t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.GOLD)] = 0
+                occ_frames.append(repack_frame(frame, tables=t_list))
+                occ_specs.append((gid, "当前金币储量(清零测试)", "Current Gold Pile (0G Probe)", "gold_zero"))
+            elif kind_i in (int(S.Kind.SHOP), int(S.Kind.EVENT)):
+                t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
+                t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.GOLD)] = cur_gold + 300
+                occ_frames.append(repack_frame(frame, tables=t_list))
+                occ_specs.append((gid, "当前金币预算(+300G测试)", "Gold Budget (+300G Probe)", "gold_rich"))
 
         elif gid == "deck_core":
             if bool(frame.gvals[int(S.G.IN_COMBAT)]):
@@ -2553,14 +3053,14 @@ def evaluate_causal_attribution(
                     opts_t[oi, int(S.OptionCol.REF_ROW)] = cmap.get(old_r, -1)
             t_list[int(S.Table.CARDS)] = cards[keep].copy() if keep else np.zeros((0, cards.shape[1]), dtype=np.int32)
             occ_frames.append(repack_frame(frame, tables=t_list, card_row_map=cmap))
-            occ_specs.append((gid, l_zh, l_en))
+            occ_specs.append((gid, l_zh, l_en, "occlude"))
 
         elif gid == "forecast":
             fc = getattr(frame, "forecast", None)
             if fc is None or len(fc) == 0:
                 continue
             occ_frames.append(repack_frame(frame, drop_ext_tids={int(S.FORECAST_TABLE)}))
-            occ_specs.append((gid, l_zh, l_en))
+            occ_specs.append((gid, l_zh, l_en, "occlude"))
 
         elif gid == "draw_pile":
             draw_rows = [i for i in range(len(cards)) if int(cards[i, int(S.CardCol.ZONE)]) == int(S.Zone.DRAW)]
@@ -2575,7 +3075,7 @@ def evaluate_causal_attribution(
             if len(t_list[int(S.Table.SEATS)]) > acting:
                 t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.DRAW_COUNT)] = 0
             occ_frames.append(repack_frame(frame, tables=t_list, card_row_map=cmap))
-            occ_specs.append((gid, l_zh, l_en))
+            occ_specs.append((gid, l_zh, l_en, "occlude"))
 
         elif gid == "discard_exhaust":
             de_rows = [
@@ -2597,7 +3097,7 @@ def evaluate_causal_attribution(
                 t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.DISCARD_COUNT)] = 0
                 t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.EXHAUST_COUNT)] = 0
             occ_frames.append(repack_frame(frame, tables=t_list, card_row_map=cmap))
-            occ_specs.append((gid, l_zh, l_en))
+            occ_specs.append((gid, l_zh, l_en, "occlude"))
 
         elif gid == "potions":
             if int(S.Table.POTIONS) in protected_tables or len(potions) == 0:
@@ -2618,7 +3118,7 @@ def evaluate_causal_attribution(
             occ_frames.append(
                 repack_frame(frame, tables=t_list, drop_ext_tids={int(S.POT_CALC_TABLE)}, potion_row_map={})
             )
-            occ_specs.append((gid, l_zh, l_en))
+            occ_specs.append((gid, l_zh, l_en, "occlude"))
 
         elif gid == "relics":
             if int(S.Table.RELICS) in protected_tables or len(relics) == 0:
@@ -2631,7 +3131,7 @@ def evaluate_causal_attribution(
                     o[i, int(S.OptionCol.REF_TABLE)] = -1
                     o[i, int(S.OptionCol.REF_ROW)] = -1
             occ_frames.append(repack_frame(frame, tables=t_list, relic_row_map={}))
-            occ_specs.append((gid, l_zh, l_en))
+            occ_specs.append((gid, l_zh, l_en, "occlude"))
 
         elif gid == "powers":
             if len(powers) == 0:
@@ -2639,7 +3139,7 @@ def evaluate_causal_attribution(
             t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
             t_list[int(S.Table.POWERS)] = np.zeros((0, powers.shape[1]), dtype=np.int32)
             occ_frames.append(repack_frame(frame, tables=t_list))
-            occ_specs.append((gid, l_zh, l_en))
+            occ_specs.append((gid, l_zh, l_en, "occlude"))
 
         elif gid == "route_boss":
             if int(frame.kind) == int(S.Kind.MAP) or int(S.Table.MAP_NODES) in protected_tables:
@@ -2669,7 +3169,7 @@ def evaluate_causal_attribution(
                     drop_ext_tids={int(S.ROUTE_TABLE), int(S.PUB_MAP_NODE_ODDS_TABLE)},
                 )
             )
-            occ_specs.append((gid, l_zh, l_en))
+            occ_specs.append((gid, l_zh, l_en, "occlude"))
 
         elif gid == "other_hand":
             if int(frame.kind) != int(S.Kind.COMBAT):
@@ -2691,25 +3191,31 @@ def evaluate_causal_attribution(
                     0, int(t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.HAND_COUNT)]) - len(drop_hand)
                 )
             occ_frames.append(repack_frame(frame, tables=t_list, card_row_map=cmap))
-            occ_specs.append((gid, l_zh, l_en))
+            occ_specs.append((gid, l_zh, l_en, "occlude"))
 
     out, attn_np, enc = _batch_forward_eval(
         model, occ_frames, bf16_enabled, batch_to_fn, capture_last_attn_row0=True
     )
 
+    def _branch_score(logits_arr: np.ndarray, rows: list[int]) -> float | None:
+        vals = [float(logits_arr[r]) for r in rows if 0 <= r < len(logits_arr) and math.isfinite(float(logits_arr[r]))]
+        return _branch_logsumexp(vals) if vals else None
+
     base_logits = out["logits"][0]
-    base_margin = float(base_logits[top_row]) - float(base_logits[alt_row])
+    bt = _branch_score(base_logits, top_rows)
+    ba = _branch_score(base_logits, alt_rows)
+    if bt is None or ba is None:
+        return [], [], []
+    base_margin = bt - ba
     base_pwin = float(out["pwin"][0])
     base_val = float(out["value"][0])
 
     drivers: list[dict[str, Any]] = []
-    for k, (gid, l_zh, l_en) in enumerate(occ_specs, start=1):
+    for k, (gid, l_zh, l_en, pmode) in enumerate(occ_specs, start=1):
         occ_logits = out["logits"][k]
-        if top_row >= len(occ_logits) or alt_row >= len(occ_logits):
-            continue
-        z_t = float(occ_logits[top_row])
-        z_a = float(occ_logits[alt_row])
-        if not (math.isfinite(z_t) and math.isfinite(z_a)):
+        z_t = _branch_score(occ_logits, top_rows)
+        z_a = _branch_score(occ_logits, alt_rows)
+        if z_t is None or z_a is None:
             continue
         occ_margin = z_t - z_a
         d_margin = base_margin - occ_margin
@@ -2719,6 +3225,7 @@ def evaluate_causal_attribution(
         direction = "supports_top" if d_margin > 0.08 else ("favors_alt" if d_margin < -0.08 else "neutral")
         drivers.append({
             "group": gid,
+            "probe_mode": pmode,
             "label_zh": l_zh,
             "label_en": l_en,
             "delta_margin": round(_finite(d_margin), 3),
@@ -2729,8 +3236,8 @@ def evaluate_causal_attribution(
         })
 
     drivers.sort(key=lambda d: (not d["flipped"], -abs(d["delta_margin"])))
-    attn_top = _extract_attention_entities(frame, enc.sample(0), attn_np, top_row, vocab)
-    return drivers, attn_top
+    attn_top, action_attn = _extract_attention_entities(frame, enc.sample(0), attn_np, top_row, alt_row, vocab)
+    return drivers, attn_top, action_attn
 
 
 # ---------------------------------------------------------------------------
@@ -2812,40 +3319,58 @@ def synthesize_expert_brief(
     driver_short_en = ""
 
     if counterfactuals:
+        best_all = counterfactuals[0]
         non_base = [c for c in counterfactuals if not c.get("is_baseline")]
         base = next((c for c in counterfactuals if c.get("is_baseline")), None)
-        if non_base:
+        if best_all.get("is_baseline") and non_base:
+            best_non = non_base[0]
+            dpw_n = float(best_non.get("delta_pwin_vs_base", 0.0)) * 100.0
+            bname = str(best_all.get("name", "Skip"))
+            driver_short_zh = f"反事实最优【{bname}】(最强候选 {best_non['name']} 仅 {dpw_n:+.1f}%)"
+            driver_short_en = f"CF best [{bname}] (best alt {best_non['name']} {dpw_n:+.1f}%)"
+        elif non_base:
             best_cf = non_base[0]
             dpw = float(best_cf.get("delta_pwin_vs_base", 0.0)) * 100.0
             dq10 = float(best_cf.get("delta_q10_vs_base", 0.0))
             bname = str(best_cf.get("name", "?"))
             driver_short_zh = f"反事实最优【{bname}】胜率 {dpw:+.1f}% / 下限q10 {dq10:+.2f}"
             driver_short_en = f"CF best [{bname}] {dpw:+.1f}% PWin / q10 {dq10:+.2f}"
-            parts_zh = []
-            parts_en = []
-            for c in counterfactuals[:4]:
-                c_dpw = float(c.get("delta_pwin_vs_base", 0.0)) * 100.0
-                c_dq10 = float(c.get("delta_q10_vs_base", 0.0))
-                g_eff = c.get("pwin_per_100g")
-                g_str = f" ({g_eff:+.1f}%/100G)" if g_eff is not None else ""
-                tag = "基准" if c.get("is_baseline") else f"{c_dpw:+.1f}%胜率, q10{c_dq10:+.2f}{g_str}"
-                tag_en = "base" if c.get("is_baseline") else f"{c_dpw:+.1f}% PWin, q10 {c_dq10:+.2f}{g_str}"
-                parts_zh.append(f"• {c['name']}（策略{c['policy_prob']*100:.0f}%）→ 胜率{c['cf_pwin']*100:.1f}% [{tag}]")
-                parts_en.append(f"• {c['name']} ({c['policy_prob']*100:.0f}%) -> {c['cf_pwin']*100:.1f}% [{tag_en}]")
-            lines_zh.append("反事实净值对比：\n" + "\n".join(parts_zh))
-            lines_en.append("Counterfactual EV:\n" + "\n".join(parts_en))
-            if base is not None and len(non_base) >= 2:
-                gap_12 = (non_base[0]["cf_pwin"] - non_base[1]["cf_pwin"]) * 100.0
-                if abs(gap_12) < 0.8:
-                    lines_zh.append(f"前两名反事实胜率仅差 {gap_12:.1f}%，可结合下限 q10 与个人手感灵活取舍。")
-                    lines_en.append(f"Top-2 counterfactual P(Win) gap is only {gap_12:.1f}% — stylistic tradeoff.")
+        parts_zh = []
+        parts_en = []
+        for c in counterfactuals[:4]:
+            c_dpw = float(c.get("delta_pwin_vs_base", 0.0)) * 100.0
+            c_dq10 = float(c.get("delta_q10_vs_base", 0.0))
+            g_eff = c.get("pwin_per_100g")
+            g_str = f" ({g_eff:+.1f}%/100G)" if g_eff is not None else ""
+            tag = "基准" if c.get("is_baseline") else f"{c_dpw:+.1f}%胜率, q10{c_dq10:+.2f}{g_str}"
+            tag_en = "base" if c.get("is_baseline") else f"{c_dpw:+.1f}% PWin, q10 {c_dq10:+.2f}{g_str}"
+            parts_zh.append(f"• {c['name']}（策略{c['policy_prob']*100:.0f}%）→ 胜率{c['cf_pwin']*100:.1f}% [{tag}]")
+            parts_en.append(f"• {c['name']} ({c['policy_prob']*100:.0f}%) -> {c['cf_pwin']*100:.1f}% [{tag_en}]")
+        lines_zh.append("反事实净值对比：\n" + "\n".join(parts_zh))
+        lines_en.append("Counterfactual EV:\n" + "\n".join(parts_en))
+        if base is not None and len(non_base) >= 2:
+            gap_12 = (non_base[0]["cf_pwin"] - non_base[1]["cf_pwin"]) * 100.0
+            if abs(gap_12) < 0.8:
+                lines_zh.append(f"前两名反事实胜率仅差 {gap_12:.1f}%，可结合下限 q10 与个人手感灵活取舍。")
+                lines_en.append(f"Top-2 counterfactual P(Win) gap is only {gap_12:.1f}% — stylistic tradeoff.")
 
     if causal_drivers:
         sig = [d for d in causal_drivers if abs(d["delta_margin"]) >= 0.12 or d["flipped"]][:3]
         if sig:
             def _fmt_driver_zh(d: Mapping[str, Any]) -> str:
                 dm = float(d["delta_margin"])
+                grp = str(d.get("group", ""))
+                pm = str(d.get("probe_mode", ""))
                 if d["flipped"]:
+                    if grp == "block_pressure":
+                        return f"{d['label_zh']}【满盾无伤即翻转选次选】(Δz {dm:+.2f})"
+                    if grp == "energy_bottleneck":
+                        return f"{d['label_zh']}【多1费即翻转选次选】(Δz {dm:+.2f})"
+                    if grp == "hp_budget":
+                        return f"{d['label_zh']}【满血即翻转选次选】(Δz {dm:+.2f})"
+                    if grp == "gold_budget":
+                        tag = "【清零金币即翻转选次选】" if pm == "gold_zero" else "【金币充裕(+300G)即翻转选次选】"
+                        return f"{d['label_zh']}{tag}(Δz {dm:+.2f})"
                     return f"{d['label_zh']}【屏蔽即翻转选次选】(Δz {dm:+.2f})"
                 if dm > 0:
                     return f"{d['label_zh']}→支撑首选(Δz +{dm:.2f})"
@@ -2853,7 +3378,18 @@ def synthesize_expert_brief(
 
             def _fmt_driver_en(d: Mapping[str, Any]) -> str:
                 dm = float(d["delta_margin"])
+                grp = str(d.get("group", ""))
+                pm = str(d.get("probe_mode", ""))
                 if d["flipped"]:
+                    if grp == "block_pressure":
+                        return f"{d['label_en']} [FULL BLOCK FLIPS TO ALT] (Δz {dm:+.2f})"
+                    if grp == "energy_bottleneck":
+                        return f"{d['label_en']} [+1 ENERGY FLIPS TO ALT] (Δz {dm:+.2f})"
+                    if grp == "hp_budget":
+                        return f"{d['label_en']} [FULL HP FLIPS TO ALT] (Δz {dm:+.2f})"
+                    if grp == "gold_budget":
+                        tag = "[AT 0G FLIPS TO ALT]" if pm == "gold_zero" else "[WITH +300G FLIPS TO ALT]"
+                        return f"{d['label_en']} {tag} (Δz {dm:+.2f})"
                     return f"{d['label_en']} [FLIPS TO ALT] (Δz {dm:+.2f})"
                 if dm > 0:
                     return f"{d['label_en']} supports Top1 (Δz +{dm:.2f})"
@@ -2986,7 +3522,8 @@ def explain_frame(
     counterfactuals: list[dict[str, Any]] = []
     try:
         counterfactuals = evaluate_macro_counterfactuals(
-            model, frame, actions_sorted, vocab, catalog, bf16_enabled, batch_to_fn
+            model, frame, actions_sorted, vocab, catalog, bf16_enabled, batch_to_fn,
+            removal_rule=removal_rule,
         )
     except Exception as e:
         log.warning("macro counterfactual evaluation failed (%s: %s)", type(e).__name__, e)
@@ -2994,13 +3531,14 @@ def explain_frame(
 
     causal_drivers: list[dict[str, Any]] = []
     attention_top: list[dict[str, Any]] = []
+    action_attention: list[dict[str, Any]] = []
     try:
-        causal_drivers, attention_top = evaluate_causal_attribution(
+        causal_drivers, attention_top, action_attention = evaluate_causal_attribution(
             model, frame, top_row, alt_row, vocab, catalog, bf16_enabled, batch_to_fn
         )
     except Exception as e:
         log.warning("causal attribution failed (%s: %s)", type(e).__name__, e)
-        causal_drivers, attention_top = [], []
+        causal_drivers, attention_top, action_attention = [], [], []
 
     synthesis = synthesize_expert_brief(
         val_dist=val_dist,
@@ -3021,6 +3559,7 @@ def explain_frame(
         "counterfactuals": counterfactuals,
         "causal_drivers": causal_drivers,
         "attention_top": attention_top,
+        "action_attention": action_attention,
         "synthesis": synthesis,
         "explain_ms": round(elapsed_ms, 2),
     }

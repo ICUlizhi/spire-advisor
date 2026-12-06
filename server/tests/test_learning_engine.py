@@ -438,6 +438,275 @@ class TestEndToEndLearningEngineAndTCP(unittest.TestCase):
             self.assertEqual(len(ex["counterfactuals"]), 3)  # No-op + 2 choices
             self.assertTrue(any(c["kind"] == expected_kind for c in ex["counterfactuals"]))
 
+    def test_duplicate_cards_dedup_in_policy_dist(self) -> None:
+        vh, ch = int(self.vocab.hash), int(self.catalog.hash)
+        silent = self._id("character", "SILENT")
+        strike = self._id("card", "STRIKE_SILENT")
+        defend = self._id("card", "DEFEND_SILENT")
+
+        # Two identical Defend copies in hand + Strike targeting E1 vs E2
+        fb = self._enrich(
+            _pack_obs_frame(
+                vocab_hash=vh, catalog_hash=ch, episode_id=91, step_id=1,
+                kind=int(S.Kind.COMBAT), in_combat=True, floor=3,
+                seats=[(0, silent, 4)], creatures=[(0, 1, 50, 0), (-1, 1, 20, 0), (-1, 1, 15, 0)],
+                cards=[
+                    (int(S.Zone.HAND), 0, 1, defend, 0),
+                    (int(S.Zone.HAND), 1, 1, defend, 0),
+                    (int(S.Zone.HAND), 2, 1, strike, 0),
+                ],
+                map_nodes=3,
+                actions=[
+                    (int(S.Verb.PLAY_CARD), 0, -1),  # Defend copy #1
+                    (int(S.Verb.PLAY_CARD), 1, -1),  # Defend copy #2
+                    (int(S.Verb.PLAY_CARD), 2, 1),   # Strike -> E1
+                    (int(S.Verb.PLAY_CARD), 2, 2),   # Strike -> E2
+                ],
+                include_forecast=True, include_calc=True, include_struct_ref=True,
+                include_public_v2=True, include_calc5=True, include_calc6=True,
+            ),
+            hp=50, max_hp=70, card_src_rows={0: 0, 1: 1, 2: 2, 3: 2},
+        )
+        fr = parse_frame(fb, verify_hashes=False)
+        # Ensure TGT_ROW is set distinctly on rows 2 and 3
+        t = [le._tbl(fr, i).copy() for i in range(int(S.N_TABLES))]
+        t[int(S.Table.ACTIONS)][2, int(S.ActionCol.TGT_ROW)] = 1
+        t[int(S.Table.ACTIONS)][3, int(S.ActionCol.TGT_ROW)] = 2
+        fr = le.repack_frame(fr, tables=t)
+
+        # Case A: Defend copy #1 and #2 tie at 48% each -> MUST merge to 96% locked, NOT knife_edge!
+        acts_a = [
+            {"row": 0, "prob": 0.48, "logit": 5.0, "banned": False},
+            {"row": 1, "prob": 0.48, "logit": 5.0, "banned": False},
+            {"row": 2, "prob": 0.03, "logit": 2.2, "banned": False},
+            {"row": 3, "prob": 0.01, "logit": 1.1, "banned": False},
+        ]
+        pd_a = le.analyze_policy_dist(fr, acts_a, entropy=0.88, entropy_norm=0.63, vocab=self.vocab, catalog=self.catalog)
+        self.assertEqual(pd_a["top1_row"], 0)
+        self.assertEqual(pd_a["top1_copies"], 2)
+        self.assertAlmostEqual(pd_a["top1_prob"], 0.96, places=4)
+        self.assertEqual(pd_a["top2_row"], 2)
+        self.assertEqual(pd_a["alt_branch_row"], 2)
+        self.assertAlmostEqual(pd_a["margin_logit"], 2.8 + math.log(2.0), places=3)
+        self.assertEqual(pd_a["conviction"], "locked")
+        self.assertEqual(pd_a["n_distinct"], 3)
+
+        # Case B: Same Strike targeting E1 vs E2 -> MUST stay distinct!
+        acts_b = [
+            {"row": 2, "prob": 0.55, "logit": 4.0, "banned": False},
+            {"row": 3, "prob": 0.40, "logit": 3.68, "banned": False},
+            {"row": 0, "prob": 0.025, "logit": 0.9, "banned": False},
+            {"row": 1, "prob": 0.025, "logit": 0.9, "banned": False},
+        ]
+        pd_b = le.analyze_policy_dist(fr, acts_b, entropy=0.90, entropy_norm=0.65, vocab=self.vocab, catalog=self.catalog)
+        self.assertEqual(pd_b["top1_row"], 2)
+        self.assertEqual(pd_b["top1_copies"], 1)
+        self.assertEqual(pd_b["top2_row"], 3)
+        self.assertAlmostEqual(pd_b["margin_logit"], 0.32, places=3)
+
+        # Case C: Split-majority duplicates (Defend#1 30% + Defend#2 29% = 59% > Strike 41%)
+        # Exact logsumexp branch margin MUST stay positive (ln(0.59/0.41) ≈ +0.36), never negative!
+        acts_c = [
+            {"row": 2, "prob": 0.41, "logit": 0.31, "banned": False},
+            {"row": 0, "prob": 0.30, "logit": 0.00, "banned": False},
+            {"row": 1, "prob": 0.29, "logit": -0.03, "banned": False},
+        ]
+        pd_c = le.analyze_policy_dist(fr, acts_c, entropy=1.08, entropy_norm=0.98, vocab=self.vocab, catalog=self.catalog)
+        self.assertEqual(pd_c["top1_row"], 0)
+        self.assertEqual(pd_c["top1_copies"], 2)
+        self.assertAlmostEqual(pd_c["top1_prob"], 0.59, places=4)
+        self.assertEqual(pd_c["top2_row"], 2)
+        self.assertGreater(pd_c["margin_logit"], 0.30)
+
+        # Case D: step_review MUST grade playing Defend copy #2 (row=1) as agreed='top' when top_row=0!
+        fake_resp = {
+            "actions": acts_a,
+            "pwin": 0.65,
+            "value": 0.80,
+            "val_dist": {"q10": 0.20, "p_collapse": 0.05},
+            "hp_pred": 0.72,
+            "floors_pred": 20.0,
+        }
+        snap = le.build_prev_eval_snapshot(fr, fake_resp, self.catalog)
+        self.assertEqual(snap.top_row, 0)
+        self.assertAlmostEqual(snap.top_prob, 0.96, places=4)
+        rev = le.compute_step_review(snap, fr, fake_resp, prev_action=1)
+        self.assertIsNotNone(rev)
+        self.assertTrue(rev["agreed"])
+        self.assertEqual(rev["grade"], "top")
+        self.assertEqual(rev["human_rank"], 1)
+        self.assertAlmostEqual(rev["human_prob"], 0.96, places=4)
+        self.assertAlmostEqual(rev["human_delta_logit"], 0.0, places=4)
+
+    def test_multiset_deck_mutations_and_combat_probes(self) -> None:
+        vh, ch = int(self.vocab.hash), int(self.catalog.hash)
+        silent = self._id("character", "SILENT")
+        strike = self._id("card", "STRIKE_SILENT")
+        defend = self._id("card", "DEFEND_SILENT")
+        blade = self._id("card", "BLADE_DANCE")
+
+        # 1. Multiset helpers must split/decrement COUNT>1 rows instead of mutating all copies at once
+        ncols = int(S.N_COLS[int(S.Table.CARDS)])
+        c_arr = np.zeros((2, ncols), dtype=np.int32)
+        c_arr[0, [int(S.CardCol.ZONE), int(S.CardCol.POS), int(S.CardCol.COUNT), int(S.CardCol.CARD_ID)]] = [int(S.Zone.DECK), -1, 5, strike]
+        c_arr[1, [int(S.CardCol.ZONE), int(S.CardCol.POS), int(S.CardCol.COUNT), int(S.CardCol.CARD_ID)]] = [int(S.Zone.DECK), -1, 5, defend]
+
+        # Add duplicate Strike -> merges to COUNT=6
+        offer_s = c_arr[0].copy()
+        offer_s[int(S.CardCol.ZONE)] = int(S.Zone.OFFER)
+        offer_s[int(S.CardCol.POS)] = 0
+        offer_s[int(S.CardCol.COUNT)] = 1
+        c_added, _ = le._deck_add_card_multiset(c_arr.copy(), offer_s, 99, {0: 0, 1: 1})
+        self.assertEqual(len(c_added), 2)
+        self.assertEqual(int(c_added[0, int(S.CardCol.COUNT)]), 6)
+
+        # Upgrade 1 Strike out of 5 -> Strike(COUNT=4) + Strike+(COUNT=1)
+        c_upg, _ = le._deck_upgrade_one_multiset(c_arr.copy(), 0, self.catalog, {0: 0, 1: 1})
+        self.assertEqual(len(c_upg), 3)
+        self.assertEqual(int(c_upg[0, int(S.CardCol.COUNT)]), 4)
+        self.assertEqual(int(c_upg[2, int(S.CardCol.UPGRADE_LEVEL)]), 1)
+        self.assertEqual(int(c_upg[2, int(S.CardCol.COUNT)]), 1)
+
+        # Remove 1 Strike out of 5 -> Strike(COUNT=4), NOT deleted!
+        c_rem, _ = le._deck_remove_one_multiset(c_arr.copy(), 0, {0: 0, 1: 1})
+        self.assertEqual(len(c_rem), 2)
+        self.assertEqual(int(c_rem[0, int(S.CardCol.COUNT)]), 4)
+
+        # 2. Combat explain produces block_pressure, energy_bottleneck & action_attention when TURN has incoming dmg
+        fb = self._enrich(
+            _pack_obs_frame(
+                vocab_hash=vh, catalog_hash=ch, episode_id=92, step_id=1,
+                kind=int(S.Kind.COMBAT), in_combat=True, floor=5,
+                seats=[(0, silent, 4)], creatures=[(0, 1, 40, 0), (-1, 1, 30, 0)],
+                cards=[
+                    (int(S.Zone.HAND), 0, 1, strike, 0),
+                    (int(S.Zone.HAND), 1, 1, defend, 0),
+                    (int(S.Zone.HAND), 2, 1, blade, 0),
+                    (int(S.Zone.DRAW), -1, 3, strike, 0),
+                ],
+                map_nodes=3,
+                actions=[
+                    (int(S.Verb.PLAY_CARD), 0, 1),
+                    (int(S.Verb.PLAY_CARD), 1, -1),
+                    (int(S.Verb.PLAY_CARD), 2, -1),
+                    (int(S.Verb.END_TURN), -1, -1),
+                ],
+                include_forecast=True, include_calc=True, include_struct_ref=True,
+                include_public_v2=True, include_calc5=True, include_calc6=True,
+            ),
+            hp=40, max_hp=70, card_src_rows={0: 0, 1: 1, 2: 2},
+        )
+        fr0 = parse_frame(fb, verify_hashes=False)
+        turn_rep = np.array([[0, 40, 0, 18, 0, 18, 18, 18, 5, 13, 0]], dtype=np.int32)
+        fb_turn = bytes(le.repack_frame(fr0, replace_ext={int(S.TURN_TABLE): turn_rep}).payload)
+        r = self.eng.infer(req_id=50, game="probe_test", frame_bytes=fb_turn)
+        self.assertTrue(r["ok"])
+        ex = self.eng.explain(req_id=51, game="probe_test")
+        self.assertTrue(ex["ok"])
+        groups = {d["group"] for d in ex["causal_drivers"]}
+        self.assertIn("block_pressure", groups)
+        self.assertIn("energy_bottleneck", groups)
+        self.assertIn("action_attention", ex)
+
+    def test_map_gold_zero_probe_and_stay_in_shop_counterfactuals(self) -> None:
+        vh, ch = int(self.vocab.hash), int(self.catalog.hash)
+        silent = self._id("character", "SILENT")
+        strike = self._id("card", "STRIKE_SILENT")
+        defend = self._id("card", "DEFEND_SILENT")
+        blade = self._id("card", "BLADE_DANCE")
+
+        # 1. MAP screen: MUST skip biased teleport counterfactuals AND emit gold_budget (gold_zero)
+        fb_map = _pack_obs_frame(
+            vocab_hash=vh, catalog_hash=ch, episode_id=93, step_id=1,
+            kind=int(S.Kind.MAP), in_combat=False, floor=4,
+            seats=[(0, silent, 3)],
+            cards=[
+                (int(S.Zone.DECK), -1, 5, strike, 0),
+                (int(S.Zone.DECK), -1, 4, defend, 0),
+            ],
+            map_nodes=4,
+            actions=[
+                (int(S.Verb.TRAVEL), 1, -1),
+                (int(S.Verb.TRAVEL), 2, -1),
+            ],
+            include_forecast=True, include_calc=True, include_struct_ref=True,
+            include_public_v2=True, include_calc5=True, include_calc6=True,
+        )
+        fr_map = parse_frame(fb_map, verify_hashes=False)
+        t_m = [le._tbl(fr_map, i).copy() for i in range(int(S.N_TABLES))]
+        t_m[int(S.Table.SEATS)][0, int(S.SeatCol.GOLD)] = 220
+        t_m[int(S.Table.SEATS)][0, int(S.SeatCol.HP)] = 45
+        t_m[int(S.Table.SEATS)][0, int(S.SeatCol.MAX_HP)] = 70
+        t_m[int(S.Table.ACTIONS)][0, int(S.ActionCol.SRC_TABLE)] = int(S.Table.MAP_NODES)
+        t_m[int(S.Table.ACTIONS)][0, int(S.ActionCol.SRC_ROW)] = 1
+        t_m[int(S.Table.ACTIONS)][1, int(S.ActionCol.SRC_TABLE)] = int(S.Table.MAP_NODES)
+        t_m[int(S.Table.ACTIONS)][1, int(S.ActionCol.SRC_ROW)] = 2
+        fb_map2 = bytes(le.repack_frame(fr_map, tables=t_m).payload)
+        rm = self.eng.infer(req_id=60, game="map_gold_test", frame_bytes=fb_map2)
+        self.assertTrue(rm["ok"])
+        exm = self.eng.explain(req_id=61, game="map_gold_test")
+        self.assertTrue(exm["ok"])
+        self.assertEqual(exm["counterfactuals"], [])
+        gold_drvs = [d for d in exm["causal_drivers"] if d["group"] == "gold_budget"]
+        self.assertEqual(len(gold_drvs), 1)
+        self.assertEqual(gold_drvs[0]["probe_mode"], "gold_zero")
+
+        # 2. SHOP screen: stay-in-shop counterfactuals + gold_budget (gold_rich)
+        fb_shop = _pack_obs_frame(
+            vocab_hash=vh, catalog_hash=ch, episode_id=94, step_id=1,
+            kind=int(S.Kind.SHOP), in_combat=False, floor=5,
+            seats=[(0, silent, 3)],
+            cards=[
+                (int(S.Zone.DECK), -1, 5, strike, 0),
+                (int(S.Zone.DECK), -1, 4, defend, 0),
+                (int(S.Zone.OFFER), 0, 1, blade, 0),
+            ],
+            map_nodes=3,
+            actions=[
+                (int(S.Verb.CHOOSE_OPTION), 0, -1),
+                (int(S.Verb.CHOOSE_OPTION), 1, -1),
+                (int(S.Verb.PROCEED), -1, -1),
+            ],
+            include_forecast=True, include_calc=True, include_struct_ref=True,
+            include_public_v2=True, include_calc5=True, include_calc6=True,
+        )
+        fr_shop = parse_frame(fb_shop, verify_hashes=False)
+        t_s = [le._tbl(fr_shop, i).copy() for i in range(int(S.N_TABLES))]
+        t_s[int(S.Table.SEATS)][0, int(S.SeatCol.GOLD)] = 180
+        t_s[int(S.Table.SEATS)][0, int(S.SeatCol.HP)] = 55
+        t_s[int(S.Table.SEATS)][0, int(S.SeatCol.MAX_HP)] = 70
+        opts = np.zeros((2, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
+        opts[:, int(S.OptionCol.VAR_OFF)] = -1
+        opts[:, int(S.OptionCol.REF_OFF)] = -1
+        f_ok = int(S.OptionFlag.STOCKED) | int(S.OptionFlag.AFFORDABLE)
+        opts[0, int(S.OptionCol.KIND)] = int(S.OptionKind.SHOP_ENTRY)
+        opts[0, int(S.OptionCol.FLAGS)] = f_ok
+        opts[0, int(S.OptionCol.PRICE)] = 75
+        opts[0, int(S.OptionCol.REF_TABLE)] = int(S.Table.CARDS)
+        opts[0, int(S.OptionCol.REF_ROW)] = 2
+        opts[1, int(S.OptionCol.KIND)] = int(S.OptionKind.SHOP_ENTRY)
+        opts[1, int(S.OptionCol.FLAGS)] = f_ok
+        opts[1, int(S.OptionCol.PRICE)] = 75
+        opts[1, int(S.OptionCol.REF_TABLE)] = -1
+        opts[1, int(S.OptionCol.REF_ROW)] = -1
+        t_s[int(S.Table.OPTIONS)] = opts
+        t_s[int(S.Table.ACTIONS)][0, int(S.ActionCol.SRC_TABLE)] = int(S.Table.OPTIONS)
+        t_s[int(S.Table.ACTIONS)][0, int(S.ActionCol.SRC_ROW)] = 0
+        t_s[int(S.Table.ACTIONS)][1, int(S.ActionCol.SRC_TABLE)] = int(S.Table.OPTIONS)
+        t_s[int(S.Table.ACTIONS)][1, int(S.ActionCol.SRC_ROW)] = 1
+        fb_shop2 = bytes(le.repack_frame(fr_shop, tables=t_s).payload)
+        rs = self.eng.infer(req_id=62, game="shop_stay_test", frame_bytes=fb_shop2)
+        self.assertTrue(rs["ok"])
+        exs = self.eng.explain(req_id=63, game="shop_stay_test")
+        self.assertTrue(exs["ok"])
+        cf_kinds = {c["kind"] for c in exs["counterfactuals"]}
+        self.assertIn("shop_leave", cf_kinds)
+        self.assertIn("shop_card", cf_kinds)
+        self.assertIn("shop_remove", cf_kinds)
+        shop_gold = [d for d in exs["causal_drivers"] if d["group"] == "gold_budget"]
+        self.assertEqual(len(shop_gold), 1)
+        self.assertEqual(shop_gold[0]["probe_mode"], "gold_rich")
+
 
 if __name__ == "__main__":
     unittest.main()

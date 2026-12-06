@@ -53,6 +53,11 @@ public sealed class AdvisorLoop : IDisposable
     private StepReviewEntry? _latestStepReview;
     private readonly List<StepReviewEntry> _runKeyDivergences = new List<StepReviewEntry>();
     private int _reviewEpisode = -1;
+    private int _runReviewedSteps;
+    private int _runTopMatches;
+    private int _runBookLines;
+    private int _runBlunders;
+    private double _runDetDeltaPwin;
     private int _seenConnectGen = -1;
     private string _liveModelName = "";
     private string _liveModelFile = "";
@@ -175,6 +180,17 @@ public sealed class AdvisorLoop : IDisposable
         _learning = new LearningPanel(root, cfg.HudScale);
         _learning.CloseRequested = () => SetLearningMode(false);
         _learning.OpenSettingsRequested = () => _settings.Toggle();
+        _learning.BlindToggleRequested = () =>
+        {
+            _cfg.LearningBlindMode = !_cfg.LearningBlindMode;
+            _cfg.Save(_configPath);
+            _learning.SetBlindMode(_cfg.LearningBlindMode);
+            _learningRenderedSerial = -1;
+            _lastMarked = -1;
+            _settings.RefreshFromConfig();
+            RenderLearning();
+            Render();
+        };
         _learning.DeepExplainRequested = () => RequestDeepExplain(force: true);
         _learning.KimiRequested = deep => _ = ExplainWithKimi(deep, reviewDivergence: false);
         _learning.KimiReviewRequested = deep => _ = ExplainWithKimi(deep, reviewDivergence: true);
@@ -885,6 +901,25 @@ public sealed class AdvisorLoop : IDisposable
         _liveFrameCharacter = "";
         _learningPrompt = "";
         _learningRenderedSerial = -1;
+        _learningKimiPromptSerial = -1;
+        _explainReply = null;
+        _explainSerial = -1;
+        _explainRequestedSerial = -1;
+        _prevReviewLabels.Clear();
+        _prevReviewPrompt = "";
+        _latestStepReview = null;
+        _runKeyDivergences.Clear();
+        _reviewEpisode = -1;
+        _runReviewedSteps = 0;
+        _runTopMatches = 0;
+        _runBookLines = 0;
+        _runBlunders = 0;
+        _runDetDeltaPwin = 0.0;
+        _kimiForDivergence = false;
+        _learningRequest++;
+        try { _kimiCts?.Cancel(); _kimiCts?.Dispose(); } catch { }
+        _kimiCts = null;
+        _learning.ClearRunReviews();
         _rfMismatchStreak = 0;
         _lastMismatchRf = 0;
         InputLog.Events.Clear();
@@ -1259,6 +1294,11 @@ public sealed class AdvisorLoop : IDisposable
             _reviewEpisode = _lastEpisode;
             _latestStepReview = null;
             _runKeyDivergences.Clear();
+            _runReviewedSteps = 0;
+            _runTopMatches = 0;
+            _runBookLines = 0;
+            _runBlunders = 0;
+            _runDetDeltaPwin = 0.0;
             _learning.ClearRunReviews();
         }
         if (reply["step_review"] is JsonObject stepRev)
@@ -1267,6 +1307,11 @@ public sealed class AdvisorLoop : IDisposable
             if (rev != null)
             {
                 _latestStepReview = rev;
+                _runReviewedSteps++;
+                if (rev.Grade == "top") _runTopMatches++;
+                else if (rev.Grade == "book") _runBookLines++;
+                if (rev.Grade == "blunder") _runBlunders++;
+                if (!rev.Stochastic && !rev.Agreed) _runDetDeltaPwin += rev.DeltaPwin;
                 if (rev.IsKeyDivergence)
                 {
                     _runKeyDivergences.Add(rev);
@@ -1275,7 +1320,14 @@ public sealed class AdvisorLoop : IDisposable
                         _runKeyDivergences.RemoveAt(0);
                     }
                 }
-                _learning.SetStepReview(rev, _runKeyDivergences);
+                RunReviewStats stats = new RunReviewStats(
+                    _runReviewedSteps,
+                    _runTopMatches,
+                    _runBookLines,
+                    _runKeyDivergences.Count,
+                    _runBlunders,
+                    _runDetDeltaPwin);
+                _learning.SetStepReview(rev, _runKeyDivergences, stats);
             }
         }
         if (_cfg.LearningModeEnabled && _cfg.LearningAutoExplain && _shownState == ScanState.Ask)

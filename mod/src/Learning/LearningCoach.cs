@@ -70,6 +70,38 @@ public sealed class StepReviewEntry
     public string DecisionPrompt = "";
 }
 
+public readonly struct RunReviewStats
+{
+    public readonly int TotalSteps;
+    public readonly int TopMatches;
+    public readonly int BookLines;
+    public readonly int KeyDivergences;
+    public readonly int Blunders;
+    public readonly double DeterministicDeltaPwin;
+
+    public RunReviewStats(int totalSteps, int topMatches, int bookLines, int keyDivergences, int blunders, double deterministicDeltaPwin)
+    {
+        TotalSteps = totalSteps;
+        TopMatches = topMatches;
+        BookLines = bookLines;
+        KeyDivergences = keyDivergences;
+        Blunders = blunders;
+        DeterministicDeltaPwin = deterministicDeltaPwin;
+    }
+
+    public string Format(bool zh)
+    {
+        if (TotalSteps <= 0)
+        {
+            return zh ? "本局统计：尚无出手记录" : "Run accuracy: no moves recorded yet";
+        }
+        double acc = (TopMatches + BookLines) * 100.0 / TotalSteps;
+        return zh
+            ? $"本局统计：{TotalSteps}步｜一致率 {acc:0}%（★{TopMatches} + ◎{BookLines}）｜关键分歧 {KeyDivergences}（失误 {Blunders}）｜确定性净胜率 {DeterministicDeltaPwin * 100:+0.0;-0.0;0.0}%"
+            : $"Run accuracy: {acc:0}% over {TotalSteps} moves (★{TopMatches} + ◎{BookLines}) | {KeyDivergences} divergences ({Blunders} blunders) | det ΔPWin {DeterministicDeltaPwin * 100:+0.0;-0.0;0.0}%";
+    }
+}
+
 public static class LearningCoach
 {
     private sealed class ArchetypeRule
@@ -136,14 +168,26 @@ public static class LearningCoach
     {
         bool zh = Labels.Chinese;
         JsonArray actions = reply["actions"] as JsonArray ?? new JsonArray();
-        int topRow = ReadInt(actions.FirstOrDefault()?["row"], -1);
-        int secondRow = actions.Count > 1 ? ReadInt(actions[1]?["row"], -1) : -1;
+        JsonObject? pdist = reply["policy_dist"] as JsonObject;
+        int topRow = pdist != null ? ReadInt(pdist["top1_row"], -1) : -1;
+        if (topRow < 0) topRow = ReadInt(actions.FirstOrDefault()?["row"], -1);
+        int secondRow = pdist != null ? ReadInt(pdist["top2_row"], -1) : -1;
+        if (secondRow < 0 && actions.Count > 1) secondRow = ReadInt(actions[1]?["row"], -1);
         LegalAction? top = topRow >= 0 && topRow < d.Actions.Count ? d.Actions[topRow] : null;
         LegalAction? second = secondRow >= 0 && secondRow < d.Actions.Count ? d.Actions[secondRow] : null;
-        string topLabel = LabelFor(topRow, labels, zh ? "等待推荐" : "Waiting");
-        string secondLabel = secondRow >= 0 ? LabelFor(secondRow, labels, "?") : "";
-        double topProb = ReadDouble(actions.FirstOrDefault()?["prob"]);
-        double secondProb = actions.Count > 1 ? ReadDouble(actions[1]?["prob"]) : 0;
+        int topCopies = pdist != null ? Math.Max(1, ReadInt(pdist["top1_copies"], 1)) : 1;
+        int secondCopies = pdist != null ? Math.Max(1, ReadInt(pdist["top2_copies"], 1)) : 1;
+        string topLabel = LabelFor(topRow, labels, zh ? "等待推荐" : "Waiting")
+            + (topCopies > 1 ? (zh ? $"(同牌{topCopies}张)" : $" (x{topCopies})") : "");
+        string secondLabel = secondRow >= 0
+            ? LabelFor(secondRow, labels, "?") + (secondCopies > 1 ? (zh ? $"(同牌{secondCopies}张)" : $" (x{secondCopies})") : "")
+            : "";
+        double topProb = pdist != null && pdist["top1_prob"] != null
+            ? ReadDouble(pdist["top1_prob"])
+            : ReadDouble(actions.FirstOrDefault()?["prob"]);
+        double secondProb = pdist != null && pdist["top2_prob"] != null
+            ? ReadDouble(pdist["top2_prob"])
+            : (actions.Count > 1 ? ReadDouble(actions[1]?["prob"]) : 0);
 
         PolicyAnalysis policy = PolicyAnalysis.Create(d, labels, reply);
         JsonObject? facts = reply["tactical_facts"] as JsonObject;
@@ -371,10 +415,13 @@ public static class LearningCoach
             if (n is not JsonObject c) continue;
             int row = ReadInt(c["row"], -1);
             string kind = c["kind"]?.GetValue<string>() ?? "";
-            // Use exact C# localized label when 1-to-1 with an action row (except rest_smith where multiple cards share the Smith row)
+            // Use exact C# localized label when 1-to-1 with an action row (preserve simulated card detail for rest_smith & shop_remove)
+            string cfRawName = c["name"]?.GetValue<string>() ?? "?";
             string name = (row >= 0 && row < labels.Count && kind != "rest_smith")
-                ? labels[row]
-                : (c["name"]?.GetValue<string>() ?? "?");
+                ? (kind == "shop_remove" && cfRawName.StartsWith("Remove ", StringComparison.Ordinal)
+                    ? $"{labels[row]} ({cfRawName})"
+                    : labels[row])
+                : cfRawName;
             double pol = ReadDouble(c["policy_prob"]);
             double cfPw = ReadDouble(c["cf_pwin"]);
             double dPw = ReadDouble(c["delta_pwin_vs_base"]);
@@ -424,21 +471,41 @@ public static class LearningCoach
                 foreach (JsonObject d in sig.Take(4))
                 {
                     string group = d["group"]?.GetValue<string>() ?? "";
+                    string pmode = d["probe_mode"]?.GetValue<string>() ?? "";
                     string lbl = zh ? (d["label_zh"]?.GetValue<string>() ?? "?") : (d["label_en"]?.GetValue<string>() ?? "?");
                     double dm = ReadDouble(d["delta_margin"]);
                     bool fl = d["flipped"]?.GetValue<bool>() == true;
                     double dpw = ReadDouble(d["delta_pwin"]);
                     if (zh)
                     {
-                        string role = DescribeCausalZh(group, dm, fl);
-                        sb.AppendLine($"  • {lbl}：{role} (Δz {dm:+0.00;-0.00;0.00}, 屏蔽后Δ胜率 {dpw * 100:+0.0;-0.0;0.0}%)");
+                        string role = DescribeCausalZh(group, pmode, dm, fl);
+                        sb.AppendLine($"  • {lbl}：{role} (Δz {dm:+0.00;-0.00;0.00}, 变动后Δ胜率 {dpw * 100:+0.0;-0.0;0.0}%)");
                     }
                     else
                     {
-                        string role = DescribeCausalEn(group, dm, fl);
+                        string role = DescribeCausalEn(group, pmode, dm, fl);
                         sb.AppendLine($"  • {lbl}: {role} (Δmargin={dm:+0.00;-0.00;0.00}, ΔPWin={dpw * 100:+0.0;-0.0;0.0}%)");
                     }
                 }
+            }
+        }
+
+        if (explainReply["action_attention"] is JsonArray actAttn && actAttn.Count > 0)
+        {
+            var aParts = new List<string>();
+            foreach (JsonNode? n in actAttn.Take(4))
+            {
+                if (n is not JsonObject a) continue;
+                bool isContrast = string.Equals(a["mode"]?.GetValue<string>(), "contrastive", StringComparison.Ordinal);
+                double? dlt = ReadNullableDouble(a["delta"]);
+                string wStr = isContrast && dlt.HasValue
+                    ? $"+{dlt.Value * 100:0.0}%"
+                    : $"{ReadDouble(a["weight"]) * 100:0}%";
+                aParts.Add($"{a["kind"]?.GetValue<string>()}:{a["name"]?.GetValue<string>()}({wStr})");
+            }
+            if (aParts.Count > 0)
+            {
+                sb.AppendLine((zh ? "▸ 首选动作定向关注：" : "▸ Top-1 specific attention: ") + string.Join(" · ", aParts));
             }
         }
 
@@ -452,19 +519,24 @@ public static class LearningCoach
             }
             if (parts.Count > 0)
             {
-                sb.AppendLine((zh ? "▸ 末层注意力焦点：" : "▸ Last-layer attention: ") + string.Join(" · ", parts));
+                sb.AppendLine((zh ? "▸ 全局估值注意力焦点：" : "▸ Global valuation attention: ") + string.Join(" · ", parts));
             }
         }
         return sb.ToString().TrimEnd();
     }
 
-    private static string DescribeCausalZh(string group, double dm, bool flipped)
+    private static string DescribeCausalZh(string group, string probeMode, double dm, bool flipped)
     {
         if (flipped)
         {
             return group switch
             {
+                "block_pressure" => "【满盾无伤即翻转选次选】纯粹为了化解本回合承伤缺口",
+                "energy_bottleneck" => "【多1费即翻转选次选】受限于当前费用瓶颈的节奏妥协",
                 "hp_budget" => "【满血即翻转选次选】主要由当前低血量生存压力驱动",
+                "gold_budget" => probeMode == "gold_zero"
+                    ? "【清零金币即翻转选次选】纯粹为了兑现当前金币储量（如进商店消费）"
+                    : "【金币充裕(+300G)即翻转选次选】受限于当前金币紧缺的保守取舍",
                 "deck_core" => "【去核心牌即翻转选次选】强依赖现有流派组件协同",
                 _ => "【屏蔽即翻转选次选】决定首选胜出的核心依据",
             };
@@ -473,26 +545,41 @@ public static class LearningCoach
         {
             return group switch
             {
+                "block_pressure" => $"本回合防伤压力支撑首选（满盾无伤时首选优势缩小 {dm:0.00}）",
+                "energy_bottleneck" => $"当前费用紧张支撑首选（多1费时首选优势缩小 {dm:0.00}）",
                 "hp_budget" => $"低血线支撑首选（满血时首选优势缩小 {dm:0.00}）",
+                "gold_budget" => probeMode == "gold_zero"
+                    ? $"高金币储量支撑首选（清零金币时首选优势缩小 {dm:0.00}）"
+                    : $"当前金币偏紧支撑首选（+300G时首选优势缩小 {dm:0.00}）",
                 "deck_core" => $"现有牌组协同支撑首选（去核心牌后优势缩小 {dm:0.00}）",
                 _ => $"支撑首选（屏蔽后优势缩小 {dm:0.00}）",
             };
         }
         return group switch
         {
+            "block_pressure" => $"本回合承伤压力其实拉向次选（满盾时首选优势反扩 {-dm:0.00}，首选顶着承伤压力仍胜出）",
+            "energy_bottleneck" => $"并非因缺费妥协（多1费时首选优势反而再扩 {-dm:0.00}）",
             "hp_budget" => $"低血线其实拉向次选（满血时首选优势再扩 {-dm:0.00}，但首选硬顶血线压力仍胜出）",
+            "gold_budget" => probeMode == "gold_zero"
+                ? $"并非为了花钱（清零金币后首选优势反扩 {-dm:0.00}）"
+                : $"并非因为缺钱妥协（+300G后首选优势反而再扩 {-dm:0.00}）",
             "deck_core" => $"偏泛用/独立价值（去现有核心牌后首选优势反扩 {-dm:0.00}，并非依赖现有流派）",
             _ => $"拉向次选（屏蔽后首选优势反扩 {-dm:0.00}，但被首选硬压过）",
         };
     }
 
-    private static string DescribeCausalEn(string group, double dm, bool flipped)
+    private static string DescribeCausalEn(string group, string probeMode, double dm, bool flipped)
     {
         if (flipped)
         {
             return group switch
             {
+                "block_pressure" => "[WITH FULL BLOCK, FLIPS TO ALT] driven purely by this turn's incoming damage deficit",
+                "energy_bottleneck" => "[WITH +1 ENERGY, FLIPS TO ALT] energy-constrained tempo compromise",
                 "hp_budget" => "[AT FULL HP, FLIPS TO ALT] driven by current low-HP survival pressure",
+                "gold_budget" => probeMode == "gold_zero"
+                    ? "[AT 0 GOLD, FLIPS TO ALT] driven by current gold pile (e.g., routing to convert gold)"
+                    : "[WITH +300 GOLD, FLIPS TO ALT] driven by current gold scarcity",
                 "deck_core" => "[WITHOUT DECK CORE, FLIPS TO ALT] synergy-driven by existing non-basic deck cards",
                 _ => "[REMOVING THIS FLIPS TOP1 TO ALT] decisive driver supporting Top1",
             };
@@ -501,14 +588,24 @@ public static class LearningCoach
         {
             return group switch
             {
+                "block_pressure" => $"this-turn damage deficit supports Top1 (at full block, Top1 margin shrinks by {dm:0.00})",
+                "energy_bottleneck" => $"tight energy budget supports Top1 (with +1E, Top1 margin shrinks by {dm:0.00})",
                 "hp_budget" => $"low-HP pressure supports Top1 (at full HP, Top1 margin shrinks by {dm:0.00})",
+                "gold_budget" => probeMode == "gold_zero"
+                    ? $"current gold pile supports Top1 (at 0G, Top1 margin shrinks by {dm:0.00})"
+                    : $"tight gold budget supports Top1 (with +300G, Top1 margin shrinks by {dm:0.00})",
                 "deck_core" => $"existing deck synergy supports Top1 (removing non-basic deck shrinks Top1 margin by {dm:0.00})",
                 _ => $"supports Top1 (removing this shrinks Top1 margin by {dm:0.00})",
             };
         }
         return group switch
         {
+            "block_pressure" => $"this-turn damage pressure pulls toward Alt (at full block, Top1 lead widens by +{-dm:0.00}; Top1 wins despite incoming damage)",
+            "energy_bottleneck" => $"NOT an energy compromise (with +1E, Top1 lead widens even further by +{-dm:0.00})",
             "hp_budget" => $"low HP actually pulls toward Alt (at full HP, Top1 lead widens by +{-dm:0.00}; Top1 wins despite low HP)",
+            "gold_budget" => probeMode == "gold_zero"
+                ? $"NOT driven by holding gold (at 0G, Top1 lead widens by +{-dm:0.00})"
+                : $"NOT a gold-scarcity compromise (with +300G, Top1 lead widens even further by +{-dm:0.00})",
             "deck_core" => $"standalone value, NOT deck synergy (removing non-basic deck cards WIDENS Top1 lead by +{-dm:0.00}; existing deck actually pulled toward Alt)",
             _ => $"pulls toward Alt (removing this WIDENS Top1 lead by +{-dm:0.00}; Top1 overcomes this factor)",
         };
@@ -834,6 +931,15 @@ public static class LearningCoach
                 {
                     sb.AppendLine($"ExhaustPile ({pcs.ExhaustPile.Cards.Count}): " + string.Join(", ", pcs.ExhaustPile.Cards.Take(12).Select(Labels.Card)));
                 }
+                int topPromptRow = reply["policy_dist"] is JsonObject pdP ? ReadInt(pdP["top1_row"], -1) : -1;
+                if (topPromptRow < 0 && reply["actions"] is JsonArray aP && aP.Count > 0) topPromptRow = ReadInt(aP[0]?["row"], -1);
+                if (topPromptRow >= 0 && topPromptRow < d.Actions.Count && d.Actions[topPromptRow].Verb == Verb.PlayCard)
+                {
+                    CardModel topCard = d.Actions[topPromptRow].Source.Card;
+                    int remE = Math.Max(0, pcs.Energy - EnergyCost(topCard));
+                    string followUp = FollowUpCards(pcs, topCard, remE);
+                    if (followUp.Length > 0) sb.AppendLine($"AfterTop1EnergyBudget: {followUp}");
+                }
             }
             foreach (Creature enemy in cc.Creatures.Where(c => c.IsEnemy && c.IsAlive))
             {
@@ -876,6 +982,13 @@ public static class LearningCoach
         }
 
         sb.AppendLine("FullPolicyDistribution (Top legal actions):");
+        if (reply["policy_dist"] is JsonObject pdInfo && ReadInt(pdInfo["top1_copies"], 1) > 1)
+        {
+            int tr = ReadInt(pdInfo["top1_row"], -1);
+            int tc = ReadInt(pdInfo["top1_copies"], 1);
+            double tp = ReadDouble(pdInfo["top1_prob"]);
+            sb.AppendLine($"  [Merged identical copies] Top-1 semantic branch: {LabelFor(tr, labels, "?")} ({tc} identical copies combined = {tp * 100:0.0}%)");
+        }
         if (reply["actions"] is JsonArray actions)
         {
             foreach (JsonNode? a in actions.Take(8))
