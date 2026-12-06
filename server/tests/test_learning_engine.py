@@ -79,6 +79,10 @@ def _save_temp_dist_ckpt(tmpdir: Path, vocab: Vocab, catalog: Catalog) -> Path:
         value_vmin=-0.5,
         value_vmax=2.5,
         value_sigma=0.05,
+        structured_obs=True,
+        public_inputs_v2=True,
+        calc5_inputs=True,
+        calc6_inputs=True,
     )
     torch.manual_seed(42)
     net = SpireNet(tok.layout, mc, catalog=catalog).eval()
@@ -814,6 +818,60 @@ class TestEndToEndLearningEngineAndTCP(unittest.TestCase):
         self.assertEqual(pd_ux["top1_row"], 2)
         self.assertGreaterEqual(pd_ux["margin_logit"], 50.0)
         self.assertEqual(pd_ux["conviction"], "locked")
+
+    def test_orbs_causal_ablation_and_class_combat_resources(self) -> None:
+        vh, ch = int(self.vocab.hash), int(self.catalog.hash)
+        silent = self._id("character", "SILENT")
+        strike = self._id("card", "STRIKE_SILENT")
+        defend = self._id("card", "DEFEND_SILENT")
+
+        fb = self._enrich(
+            _pack_obs_frame(
+                vocab_hash=vh, catalog_hash=ch, episode_id=97, step_id=1,
+                kind=int(S.Kind.COMBAT), in_combat=True, floor=6,
+                seats=[(0, silent, 3)], creatures=[(0, 1, 45, 0), (-1, 1, 25, 0)],
+                cards=[
+                    (int(S.Zone.HAND), 0, 1, strike, 0),
+                    (int(S.Zone.HAND), 1, 1, defend, 0),
+                ],
+                map_nodes=3,
+                actions=[
+                    (int(S.Verb.PLAY_CARD), 0, 1),
+                    (int(S.Verb.PLAY_CARD), 1, -1),
+                    (int(S.Verb.END_TURN), -1, -1),
+                ],
+                include_forecast=True, include_calc=True, include_struct_ref=True,
+                include_public_v2=True, include_calc5=True, include_calc6=True,
+            ),
+            hp=45, max_hp=70, card_src_rows={0: 0, 1: 1},
+        )
+        fr0 = parse_frame(fb, verify_hashes=False)
+        t = [le._tbl(fr0, i).copy() for i in range(int(S.N_TABLES))]
+        t[int(S.Table.SEATS)][0, int(S.SeatCol.ORB_CAPACITY)] = 3
+        t[int(S.Table.SEATS)][0, int(S.SeatCol.STARS)] = 4
+        t[int(S.Table.SEATS)][0, int(S.SeatCol.ARROW_SLOTS)] = 3
+        t[int(S.Table.SEATS)][0, int(S.SeatCol.ARROWS_AVAILABLE)] = 2
+        orbs = np.zeros((1, int(S.N_COLS[int(S.Table.ORBS)])), dtype=np.int32)
+        orbs[0, int(S.OrbCol.SEAT)] = 0
+        orbs[0, int(S.OrbCol.POS)] = 0
+        orbs[0, int(S.OrbCol.ORB_ID)] = 1
+        orbs[0, int(S.OrbCol.PASSIVE)] = 6
+        orbs[0, int(S.OrbCol.EVOKE)] = 18
+        t[int(S.Table.ORBS)] = orbs
+        tc6 = np.zeros((1, int(S.TURN_CALC6_N_COLS)), dtype=np.int32)
+        tc6[0, int(S.TurnCalc6Col.FLAGS)] = int(S.TurnCalc6Flag.ORB_DARK_LETHAL_NOW)
+        fb2 = bytes(le.repack_frame(fr0, tables=t, replace_ext={int(S.TURN_CALC6_TABLE): tc6}).payload)
+        r = self.eng.infer(req_id=80, game="orb_ablate_test", frame_bytes=fb2)
+        self.assertTrue(r["ok"])
+        cm = r["tactical_facts"]["combat"]
+        self.assertEqual(cm["stars"], 4)
+        self.assertEqual(cm["arrows_avail"], 2)
+        self.assertEqual(cm["arrow_slots"], 3)
+        self.assertEqual(cm["orb_count"], 1)
+        self.assertIn("orb_dark_lethal", cm["calc6_flags"])
+        ex = self.eng.explain(req_id=81, game="orb_ablate_test")
+        self.assertTrue(ex["ok"])
+        self.assertIn("orbs", {d["group"] for d in ex["causal_drivers"]})
 
 
 if __name__ == "__main__":

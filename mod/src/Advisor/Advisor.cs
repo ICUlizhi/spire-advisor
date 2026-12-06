@@ -1732,7 +1732,7 @@ public sealed class AdvisorLoop : IDisposable
         _learningRenderedSerial = _serial;
     }
 
-    private async Task ExplainWithKimi(bool deep, bool reviewDivergence)
+    private async Task ExplainWithKimi(bool? deepOverride, bool reviewDivergence)
     {
         string prompt;
         if (reviewDivergence)
@@ -1768,14 +1768,15 @@ public sealed class AdvisorLoop : IDisposable
         _kimiCts = cts;
         _kimiForDivergence = reviewDivergence;
         int request = ++_learningRequest;
-        _learning.SetKimiBusy(deep);
+        bool deepEffective = deepOverride ?? string.Equals(_cfg.KimiThinkingMode, "deep", StringComparison.OrdinalIgnoreCase);
+        _learning.SetKimiBusy(deepEffective);
         try
         {
             string text = await _kimi.ExplainAsync(
                 _cfg,
                 prompt,
                 cts.Token,
-                deepOverride: deep,
+                deepOverride: deepOverride,
                 onThinkingChars: chars =>
                 {
                     Callable.From(() =>

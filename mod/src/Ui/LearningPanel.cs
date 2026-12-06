@@ -65,7 +65,7 @@ public sealed class LearningPanel
     public Action? BlindToggleRequested;
     public Action? DeepExplainRequested;
     public Action<bool>? KimiRequested; // bool deep
-    public Action<bool>? KimiReviewRequested; // bool deep
+    public Action<bool?>? KimiReviewRequested; // null = respect cfg.KimiThinkingMode
     public bool Visible => _layer.Visible;
 
     public LearningPanel(Node parent, float scale)
@@ -188,7 +188,7 @@ public sealed class LearningPanel
         _kimiReviewBtn.Pressed += () =>
         {
             SelectTab(3);
-            KimiReviewRequested?.Invoke(false);
+            KimiReviewRequested?.Invoke(null);
         };
         MakeLabel(_tabReview, zh ? "上一步复盘" : "Last Move Review", 12, Hud.Gold, true);
         _reviewLatestLabel = MakeLabel(_tabReview, zh ? "出手一步后，此处会立即给出评级与实测 Δ胜率 / Δq10。" : "Make a move to see realized ΔP(Win), ΔV, Δq10, and move grade.", 13, Hud.Cream);
@@ -220,7 +220,7 @@ public sealed class LearningPanel
         _tabKimi.AddChild(kimiRow2);
         _kimiDivBtn = MakeButton(kimiRow2, zh ? "🔍 复盘上步分歧" : "🔍 Review Last Move", Hud.Gold);
         _kimiDivBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        _kimiDivBtn.Pressed += () => KimiReviewRequested?.Invoke(true);
+        _kimiDivBtn.Pressed += () => KimiReviewRequested?.Invoke(null);
         _copyKimiBtn = MakeButton(kimiRow2, zh ? "📋 复制" : "📋 Copy", Hud.Cream);
         _copyKimiBtn.Pressed += () => CopyToClipboard(_kimiText.Text, _copyKimiBtn);
         Button settingsBtn = MakeButton(kimiRow2, zh ? "⚙ Token (F11)" : "⚙ Token (F11)", Hud.Cream);

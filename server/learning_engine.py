@@ -1108,6 +1108,22 @@ def extract_tactical_facts(
             "lethal_now": bool(t_flags & int(S.TurnFlag.LETHAL_NOW)),
             "lethal_unavoidable": bool(t_flags & int(S.TurnFlag.LETHAL_UNAVOIDABLE)),
         }
+        if seat is not None:
+            stars = int(seat[int(S.SeatCol.STARS)])
+            if stars > 0:
+                combat_info["stars"] = stars
+            arrow_slots = int(seat[int(S.SeatCol.ARROW_SLOTS)])
+            arrows_avail = int(seat[int(S.SeatCol.ARROWS_AVAILABLE)])
+            if arrow_slots > 0 or arrows_avail > 0:
+                combat_info["arrows_avail"] = arrows_avail
+                combat_info["arrow_slots"] = arrow_slots
+            melody_bits = int(seat[int(S.SeatCol.MELODY_BITS)])
+            if melody_bits > 0:
+                combat_info["melody_bits"] = melody_bits
+            orb_cap = int(seat[int(S.SeatCol.ORB_CAPACITY)])
+            if orb_cap > 0:
+                combat_info["orb_capacity"] = orb_cap
+                combat_info["orb_count"] = len(_tbl(frame, int(S.Table.ORBS)))
 
         # Foe table + FoeCalc6
         creatures = _tbl(frame, int(S.Table.CREATURES))
@@ -2859,6 +2875,7 @@ _CAUSAL_GROUPS = (
     ("discard_exhaust", "弃牌/消耗堆与洗牌周期", "Discard/Exhaust Cycle"),
     ("other_hand", "其余手牌连招配合", "Other Hand Follow-Ups"),
     ("potions", "药水库存预算", "Potion Budget"),
+    ("orbs", "充能球队列与激发收益", "Active Orb Queue"),
     ("relics", "遗物联动与计数器", "Relic Synergies"),
     ("powers", "敌我Buff/Debuff能力", "Active Powers/Debuffs"),
     ("route_boss", "后续路线/火堆/Boss压力", "Map Route & Boss Ahead"),
@@ -3073,6 +3090,7 @@ def _build_causal_occlusion_frames(
     cards = _tbl(frame, int(S.Table.CARDS))
     relics = _tbl(frame, int(S.Table.RELICS))
     potions = _tbl(frame, int(S.Table.POTIONS))
+    orbs = _tbl(frame, int(S.Table.ORBS))
     powers = _tbl(frame, int(S.Table.POWERS))
     intents = _tbl(frame, int(S.Table.INTENTS))
     nodes = _tbl(frame, int(S.Table.MAP_NODES))
@@ -3301,6 +3319,16 @@ def _build_causal_occlusion_frames(
                     o[i, int(S.OptionCol.REF_ROW)] = -1
             occ_frames.append(
                 repack_frame(frame, tables=t_list, drop_ext_tids={int(S.POT_CALC_TABLE)}, potion_row_map={})
+            )
+            occ_specs.append((gid, l_zh, l_en, "occlude"))
+
+        elif gid == "orbs":
+            if not bool(frame.gvals[int(S.G.IN_COMBAT)]) or int(S.Table.ORBS) in protected_tables or len(orbs) == 0:
+                continue
+            t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
+            t_list[int(S.Table.ORBS)] = np.zeros((0, orbs.shape[1]), dtype=np.int32)
+            occ_frames.append(
+                repack_frame(frame, tables=t_list, drop_ext_tids={int(S.TURN_CALC6_TABLE)})
             )
             occ_specs.append((gid, l_zh, l_en, "occlude"))
 
@@ -3588,6 +3616,8 @@ def synthesize_expert_brief(
                     if grp == "gold_budget":
                         tag = "【清零金币即翻转选次选】" if pm == "gold_zero" else "【金币充裕(+300G)即翻转选次选】"
                         return f"{d['label_zh']}{tag}(Δz {dm:+.2f})"
+                    if grp == "orbs":
+                        return f"{d['label_zh']}【清空充能球即翻转选次选】(Δz {dm:+.2f})"
                     return f"{d['label_zh']}【屏蔽即翻转选次选】(Δz {dm:+.2f})"
                 if dm > 0:
                     return f"{d['label_zh']}→支撑首选(Δz +{dm:.2f})"
@@ -3607,6 +3637,8 @@ def synthesize_expert_brief(
                     if grp == "gold_budget":
                         tag = "[AT 0G FLIPS TO ALT]" if pm == "gold_zero" else "[WITH +300G FLIPS TO ALT]"
                         return f"{d['label_en']} {tag} (Δz {dm:+.2f})"
+                    if grp == "orbs":
+                        return f"{d['label_en']} [WITHOUT ORBS FLIPS TO ALT] (Δz {dm:+.2f})"
                     return f"{d['label_en']} [FLIPS TO ALT] (Δz {dm:+.2f})"
                 if dm > 0:
                     return f"{d['label_en']} supports Top1 (Δz +{dm:.2f})"

@@ -541,6 +541,7 @@ public static class LearningCoach
                     ? "【清零金币即翻转选次选】纯粹为了兑现当前金币储量（如进商店消费）"
                     : "【金币充裕(+300G)即翻转选次选】受限于当前金币紧缺的保守取舍",
                 "deck_core" => "【去核心牌即翻转选次选】强依赖现有流派组件协同",
+                "orbs" => "【清空充能球即翻转选次选】强依赖当前充能球队列与激发收益",
                 _ => "【屏蔽即翻转选次选】决定首选胜出的核心依据",
             };
         }
@@ -584,6 +585,7 @@ public static class LearningCoach
                     ? "[AT 0 GOLD, FLIPS TO ALT] driven by current gold pile (e.g., routing to convert gold)"
                     : "[WITH +300 GOLD, FLIPS TO ALT] driven by current gold scarcity",
                 "deck_core" => "[WITHOUT DECK CORE, FLIPS TO ALT] synergy-driven by existing non-basic deck cards",
+                "orbs" => "[WITHOUT ORBS, FLIPS TO ALT] driven by active orb queue / evoke payoffs",
                 _ => "[REMOVING THIS FLIPS TOP1 TO ALT] decisive driver supporting Top1",
             };
         }
@@ -633,14 +635,38 @@ public static class LearningCoach
             if (combat["foes"] is JsonArray foes)
             {
                 var kills = new List<string>();
+                var c6FoeNotes = new List<string>();
                 foreach (JsonNode? n in foes)
                 {
-                    if (n is JsonObject f && f["killable"]?.GetValue<bool>() == true)
-                    {
-                        kills.Add(f["name"]?.GetValue<string>() ?? "?");
-                    }
+                    if (n is not JsonObject f) continue;
+                    string fn = f["name"]?.GetValue<string>() ?? "?";
+                    if (f["killable"]?.GetValue<bool>() == true) kills.Add(fn);
+                    if (f["doom_lethal"]?.GetValue<bool>() == true) c6FoeNotes.Add(zh ? $"{fn}:末日可斩" : $"{fn}:doom lethal");
+                    if (f["can_stun"]?.GetValue<bool>() == true) c6FoeNotes.Add(zh ? $"{fn}:本轮可眩晕" : $"{fn}:stunnable");
+                    if (f["next_turn_intangible"]?.GetValue<bool>() == true) c6FoeNotes.Add(zh ? $"{fn}:下回合无实体" : $"{fn}:intangible T+1");
+                    if (f["can_knockout_phase"]?.GetValue<bool>() == true) c6FoeNotes.Add(zh ? $"{fn}:可打进转阶段" : $"{fn}:phase knockout");
                 }
                 if (kills.Count > 0) flags.Add((zh ? "本轮可斩:" : "Killable: ") + string.Join("/", kills));
+                foreach (string cn in c6FoeNotes.Take(2)) flags.Add(cn);
+            }
+            if (combat["calc6_flags"] is JsonArray c6Arr && c6Arr.Count > 0)
+            {
+                foreach (JsonNode? cn in c6Arr.Take(3))
+                {
+                    string key = cn?.GetValue<string>() ?? "";
+                    string label = key switch
+                    {
+                        "orb_dark_lethal" => zh ? "黑球激发即斩杀" : "Dark orb lethal",
+                        "orb_frost_saves_lethal" => zh ? "冰球保命防死" : "Frost orb saves lethal",
+                        "orb_evoke_kills_foe" => zh ? "激发充能球可减员" : "Orb evoke kills foe",
+                        "osty_saves_lethal" => zh ? "Osty替死挡致命伤" : "Osty blocks lethal",
+                        "unpowered_bypasses_osty" => zh ? "无源伤穿透Osty" : "Unpowered bypasses Osty",
+                        "face_flip_reduces_dmg" => zh ? "翻面可减伤" : "Face-flip reduces dmg",
+                        "chains_of_binding" => zh ? "束缚之链限制" : "Chains of Binding",
+                        _ => "",
+                    };
+                    if (label.Length > 0) flags.Add(label);
+                }
             }
             if (combat["potions"] is JsonArray pots)
             {
@@ -958,6 +984,35 @@ public static class LearningCoach
             if (facts?["combat"] is JsonObject cf)
             {
                 sb.AppendLine($"TurnMath: incoming={ReadInt(cf["incoming"], 0)}, hp_loss_now={ReadInt(cf["hp_loss_now"], 0)}, block_reachable={ReadInt(cf["block_reachable"], 0)}, hp_loss_min={ReadInt(cf["hp_loss_min"], 0)}, lethal_now={cf["lethal_now"]}, lethal_unavoidable={cf["lethal_unavoidable"]}");
+                var resParts = new List<string>();
+                int stars = ReadInt(cf["stars"], 0);
+                if (stars > 0) resParts.Add($"Stars={stars}");
+                int arrSlots = ReadInt(cf["arrow_slots"], 0);
+                if (arrSlots > 0) resParts.Add($"Arrows={ReadInt(cf["arrows_avail"], 0)}/{arrSlots}");
+                int melBits = ReadInt(cf["melody_bits"], 0);
+                if (melBits > 0) resParts.Add($"MelodyMask=0x{melBits:X}");
+                if (resParts.Count > 0) sb.AppendLine("ClassResources: " + string.Join(", ", resParts));
+                if (cf["calc6_flags"] is JsonArray c6Prompt && c6Prompt.Count > 0)
+                {
+                    sb.AppendLine("TacticalBreakpoints (Calc6): " + string.Join(", ", c6Prompt.Select(n => n?.GetValue<string>() ?? "").Where(s => s.Length > 0)));
+                }
+                if (cf["foes"] is JsonArray foesP)
+                {
+                    var foeSp = new List<string>();
+                    foreach (JsonNode? fn in foesP)
+                    {
+                        if (fn is not JsonObject fo) continue;
+                        var tags = new List<string>();
+                        if (fo["killable"]?.GetValue<bool>() == true) tags.Add("killable");
+                        if (fo["doom_lethal"]?.GetValue<bool>() == true) tags.Add("doom_lethal");
+                        if (fo["can_stun"]?.GetValue<bool>() == true) tags.Add("stunnable");
+                        if (fo["next_turn_intangible"]?.GetValue<bool>() == true) tags.Add("intangible_T+1");
+                        if (fo["can_knockout_phase"]?.GetValue<bool>() == true) tags.Add("phase_knockout");
+                        if (ReadInt(fo["artifact"], 0) > 0) tags.Add($"artifact={ReadInt(fo["artifact"], 0)}");
+                        if (tags.Count > 0) foeSp.Add($"{fo["name"]?.GetValue<string>()}({string.Join(",", tags)})");
+                    }
+                    if (foeSp.Count > 0) sb.AppendLine("EnemyTacticalFlags: " + string.Join("; ", foeSp));
+                }
                 if (cf["forecast_next"] is JsonArray fcs && fcs.Count > 0)
                 {
                     sb.AppendLine("EnemyNextTurnForecast: " + string.Join("; ", fcs.Take(4).Select(n =>
