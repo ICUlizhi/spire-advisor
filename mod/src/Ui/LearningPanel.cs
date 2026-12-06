@@ -216,8 +216,8 @@ public sealed class LearningPanel
 
         _kimiStatus = MakeLabel(_tabKimi, "", 12, Hud.Mid);
         _kimiText = MakeLabel(_tabKimi, zh
-            ? "点击「⚡ Kimi 速解」(~2s) 或「🧠 深度推演」(~5s) 结合全概率分布、反事实 Δ胜率、因果归因与真实卡牌文本生成高阶讲解；不会自动上传或扣费。"
-            : "Click Fast (~2s) or Deep Think (~5s) for grounded grandmaster coaching using all distributions, counterfactuals, causal drivers, and exact card texts.",
+            ? "点击「⚡ Kimi 速解」（流式直出）或「🧠 深度推演」（含推理链）结合全概率分布、反事实 Δ胜率、因果归因与真实卡牌文本生成高阶讲解；不会自动上传或扣费。"
+            : "Click Fast (streaming) or Deep Think (with reasoning) for grounded grandmaster coaching using all distributions, counterfactuals, causal drivers, and exact card texts.",
             13, Hud.Muted);
 
         _panel.GuiInput += OnGuiInput;
@@ -315,6 +315,10 @@ public sealed class LearningPanel
     public void SetDecisionChangedResetKimi()
     {
         bool zh = Labels.Chinese;
+        _kimiFastBtn.Disabled = false;
+        _kimiDeepBtn.Disabled = false;
+        _kimiDivBtn.Disabled = false;
+        _kimiReviewBtn.Disabled = false;
         _kimiText.Text = zh
             ? "局面已更新。点击「⚡ Kimi 速解」或「🧠 深度推演」按需生成讲解。"
             : "Decision updated. Click Fast Coach or Deep Think on demand.";
@@ -448,8 +452,11 @@ public sealed class LearningPanel
         float scrollH = _expanded ? Math.Clamp(vp.Y * 0.42f, 240, 440 * _scale) : 0;
         _scroll.CustomMinimumSize = _expanded ? new Vector2(innerW, scrollH) : Vector2.Zero;
 
-        float compactH = (_reviewBanner.Visible ? 155 : 122) * _scale;
-        float targetHeight = _expanded ? Math.Min(scrollH + (_reviewBanner.Visible ? 132 : 104) * _scale, vp.Y - 48) : compactH;
+        float compactH = (_reviewBanner.Visible ? 186 : 142) * _scale;
+        float contentMinH = _expanded
+            ? scrollH + (_reviewBanner.Visible ? 148 : 112) * _scale
+            : Math.Max(compactH, _root.GetCombinedMinimumSize().Y + 28 * _scale);
+        float targetHeight = Math.Min(contentMinH, vp.Y - 48);
         _panel.Size = new Vector2(width, targetHeight);
         _root.Position = new Vector2(12 * _scale, 12 * _scale);
         _root.Size = new Vector2(width - 24 * _scale, targetHeight - 24 * _scale);

@@ -356,6 +356,7 @@ public sealed class KimiClient : IDisposable
             var providerBase = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var providerKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var modelToProvider = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var modelToId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (string rawLine in text.Split('\n'))
             {
@@ -384,14 +385,17 @@ public sealed class KimiClient : IDisposable
                 {
                     string mname = currentSection.Substring("models.".Length).Trim('"');
                     if (k == "provider") modelToProvider[mname] = v;
+                    else if (k == "model") modelToId[mname] = v;
                 }
             }
 
             string? chosenProvider = null;
+            string? chosenModelId = null;
             if (!string.IsNullOrEmpty(defaultModel) && modelToProvider.TryGetValue(defaultModel, out string? dp)
                 && providerKey.TryGetValue(dp, out string? dk) && !string.IsNullOrEmpty(dk))
             {
                 chosenProvider = dp;
+                modelToId.TryGetValue(defaultModel, out chosenModelId);
             }
             else
             {
@@ -411,7 +415,7 @@ public sealed class KimiClient : IDisposable
 
             baseUrl = foundBase;
             apiKey = foundKey;
-            model = DefaultModel;
+            model = !string.IsNullOrEmpty(chosenModelId) ? chosenModelId : DefaultModel;
             return true;
         }
         catch

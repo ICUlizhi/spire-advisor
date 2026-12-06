@@ -1535,6 +1535,40 @@ def repack_frame(
     else:
         t_out = [np.ascontiguousarray(t, dtype="<i4") for t in tables]
 
+    # Remap VARS.OWNER_ROW centrally whenever CARDS/RELICS/POTIONS rows were compacted
+    if card_row_map is not None or relic_row_map is not None or potion_row_map is not None:
+        vars_arr = t_out[int(S.Table.VARS)]
+        if len(vars_arr) > 0:
+            t_c = int(S.Table.CARDS)
+            t_r = int(S.Table.RELICS)
+            t_p = int(S.Table.POTIONS)
+            kept_v = []
+            for vi in range(len(vars_arr)):
+                ot = int(vars_arr[vi, int(S.VarCol.OWNER_TABLE)])
+                orow = int(vars_arr[vi, int(S.VarCol.OWNER_ROW)])
+                if ot == t_c and card_row_map is not None:
+                    if orow in card_row_map:
+                        vr = vars_arr[vi].copy()
+                        vr[int(S.VarCol.OWNER_ROW)] = card_row_map[orow]
+                        kept_v.append(vr)
+                elif ot == t_r and relic_row_map is not None:
+                    if orow in relic_row_map:
+                        vr = vars_arr[vi].copy()
+                        vr[int(S.VarCol.OWNER_ROW)] = relic_row_map[orow]
+                        kept_v.append(vr)
+                elif ot == t_p and potion_row_map is not None:
+                    if orow in potion_row_map:
+                        vr = vars_arr[vi].copy()
+                        vr[int(S.VarCol.OWNER_ROW)] = potion_row_map[orow]
+                        kept_v.append(vr)
+                else:
+                    kept_v.append(vars_arr[vi].copy())
+            t_out[int(S.Table.VARS)] = (
+                np.stack(kept_v, axis=0).astype("<i4", copy=False)
+                if kept_v
+                else np.zeros((0, int(S.N_COLS[int(S.Table.VARS)])), dtype="<i4")
+            )
+
     _rebuild_vars_csr(t_out)
     _rebuild_creature_csr(t_out)
 
@@ -1846,22 +1880,7 @@ def evaluate_macro_counterfactuals(
                 c_arr = np.vstack([c_arr, new_card[None, :]]) if len(c_arr) > 0 else new_card[None, :]
                 if len(t_list[int(S.Table.SEATS)]) > acting:
                     t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.DECK_COUNT)] += 1
-            # Remap vars for kept + added card
-            orig_vars = t_list[int(S.Table.VARS)]
-            t_c = int(S.Table.CARDS)
-            new_vars = []
-            for vi in range(len(orig_vars)):
-                ot = int(orig_vars[vi, int(S.VarCol.OWNER_TABLE)])
-                orow = int(orig_vars[vi, int(S.VarCol.OWNER_ROW)])
-                if ot == t_c:
-                    if orow in cur_cmap:
-                        vr = orig_vars[vi].copy()
-                        vr[int(S.VarCol.OWNER_ROW)] = cur_cmap[orow]
-                        new_vars.append(vr)
-                elif ot != int(S.Table.OPTIONS):
-                    new_vars.append(orig_vars[vi].copy())
             t_list[int(S.Table.CARDS)] = c_arr
-            t_list[int(S.Table.VARS)] = np.stack(new_vars, axis=0) if new_vars else np.zeros((0, orig_vars.shape[1]), dtype=np.int32)
             t_list[int(S.Table.OPTIONS)] = np.zeros((0, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
             t_list[int(S.Table.REFS)] = np.zeros((0, int(S.N_COLS[int(S.Table.REFS)])), dtype=np.int32)
             t_list[int(S.Table.ACTIONS)] = _make_proceed_action_row(acting)
@@ -2396,7 +2415,22 @@ def _extract_attention_entities(
                 name = f"{pt}(r{int(nodes[row_idx, int(S.MapNodeCol.ROW)])})"
         elif et == int(Ent.OPTION) and row_idx < len(opts):
             kind_str = "选项"
-            name = f"Option#{row_idx}"
+            okind = int(opts[row_idx, int(S.OptionCol.KIND)])
+            key_id = int(opts[row_idx, int(S.OptionCol.KEY_ID)])
+            rtbl = int(opts[row_idx, int(S.OptionCol.REF_TABLE)])
+            rrow = int(opts[row_idx, int(S.OptionCol.REF_ROW)])
+            if rtbl == int(S.Table.CARDS) and 0 <= rrow < len(cards):
+                name = _pretty_id(_vocab_name(vocab, "card", int(cards[rrow, int(S.CardCol.CARD_ID)])))
+            elif rtbl == int(S.Table.RELICS) and 0 <= rrow < len(relics):
+                name = _pretty_id(_vocab_name(vocab, "relic", int(relics[rrow, int(S.RelicCol.RELIC_ID)])))
+            elif rtbl == int(S.Table.POTIONS) and 0 <= rrow < len(potions):
+                name = _pretty_id(_vocab_name(vocab, "potion", int(potions[rrow, int(S.PotionCol.POTION_ID)])))
+            elif okind == int(S.OptionKind.REST_OPTION):
+                name = _pretty_id(_vocab_name(vocab, "rest_option", key_id)) or f"Rest#{row_idx}"
+            elif okind == int(S.OptionKind.EVENT_OPTION):
+                name = _pretty_id(_vocab_name(vocab, "event_option", key_id)) or f"Event#{row_idx}"
+            else:
+                name = _pretty_id(_vocab_name(vocab, "shop_entry", key_id)) or f"Option#{row_idx}"
 
         if name:
             items.append({"kind": kind_str, "name": name, "weight": round(score, 4)})
@@ -2429,7 +2463,8 @@ def evaluate_causal_attribution(
     seats = _tbl(frame, int(S.Table.SEATS))
     acting = max(0, int(frame.gvals[int(S.G.ACTING_SEAT)]))
 
-    # Never drop a table directly referenced as SRC_TABLE by top_row or alt_row!
+    # Never drop a table directly referenced as SRC_TABLE (or via OPTIONS.REF_TABLE) by top_row or alt_row!
+    opts = _tbl(frame, int(S.Table.OPTIONS))
     protected_tables: set[int] = set()
     protected_card_rows: set[int] = set()
     for r in (top_row, alt_row):
@@ -2440,6 +2475,13 @@ def evaluate_causal_attribution(
                 protected_tables.add(st)
             if st == int(S.Table.CARDS) and sr >= 0:
                 protected_card_rows.add(sr)
+            elif st == int(S.Table.OPTIONS) and 0 <= sr < len(opts):
+                rt = int(opts[sr, int(S.OptionCol.REF_TABLE)])
+                rr = int(opts[sr, int(S.OptionCol.REF_ROW)])
+                if rt >= 0:
+                    protected_tables.add(rt)
+                if rt == int(S.Table.CARDS) and rr >= 0:
+                    protected_card_rows.add(rr)
 
     occ_frames: list[Frame] = [frame]
     occ_specs: list[tuple[str, str, str]] = []
@@ -2562,12 +2604,17 @@ def evaluate_causal_attribution(
                 continue
             t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
             t_list[int(S.Table.POTIONS)] = np.zeros((0, potions.shape[1]), dtype=np.int32)
-            # Clear potion refs on non-target actions
+            # Clear potion refs on non-target actions and options
             a = t_list[int(S.Table.ACTIONS)]
             for i in range(len(a)):
                 if int(a[i, int(S.ActionCol.SRC_TABLE)]) == int(S.Table.POTIONS):
                     a[i, int(S.ActionCol.SRC_TABLE)] = -1
                     a[i, int(S.ActionCol.SRC_ROW)] = -1
+            o = t_list[int(S.Table.OPTIONS)]
+            for i in range(len(o)):
+                if int(o[i, int(S.OptionCol.REF_TABLE)]) == int(S.Table.POTIONS):
+                    o[i, int(S.OptionCol.REF_TABLE)] = -1
+                    o[i, int(S.OptionCol.REF_ROW)] = -1
             occ_frames.append(
                 repack_frame(frame, tables=t_list, drop_ext_tids={int(S.POT_CALC_TABLE)}, potion_row_map={})
             )
@@ -2578,6 +2625,11 @@ def evaluate_causal_attribution(
                 continue
             t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
             t_list[int(S.Table.RELICS)] = np.zeros((0, relics.shape[1]), dtype=np.int32)
+            o = t_list[int(S.Table.OPTIONS)]
+            for i in range(len(o)):
+                if int(o[i, int(S.OptionCol.REF_TABLE)]) == int(S.Table.RELICS):
+                    o[i, int(S.OptionCol.REF_TABLE)] = -1
+                    o[i, int(S.OptionCol.REF_ROW)] = -1
             occ_frames.append(repack_frame(frame, tables=t_list, relic_row_map={}))
             occ_specs.append((gid, l_zh, l_en))
 

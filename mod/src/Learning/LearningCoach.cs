@@ -175,16 +175,16 @@ public static class LearningCoach
             double? pwinC = ReadNullableDouble(reply["pwin"]);
             if (pwinC.HasValue)
             {
-                compact.Append(zh ? $"｜胜率 {pwinC.Value * 100:0.1}%" : $" | PWin {pwinC.Value * 100:0.1}%");
+                compact.Append(zh ? $"｜胜率 {pwinC.Value * 100:0.0}%" : $" | PWin {pwinC.Value * 100:0.0}%");
             }
         }
 
         // ---- 2. High-Level Intent & Probability Distributions (Tab 1) ----
         StringBuilder intent = new StringBuilder();
-        intent.Append(zh ? "首选 " : "Top: ").Append(topLabel).Append($" ({topProb * 100:0.1}%)");
+        intent.Append(zh ? "首选 " : "Top: ").Append(topLabel).Append($" ({topProb * 100:0.0}%)");
         if (second != null)
         {
-            intent.Append(zh ? "  vs  次选 " : "  vs  #2 ").Append(secondLabel).Append($" ({secondProb * 100:0.1}%)");
+            intent.Append(zh ? "  vs  次选 " : "  vs  #2 ").Append(secondLabel).Append($" ({secondProb * 100:0.0}%)");
         }
         intent.AppendLine();
         if (!string.IsNullOrEmpty(policy.Summary)) intent.AppendLine(policy.Summary);
@@ -197,10 +197,10 @@ public static class LearningCoach
         if (pwin.HasValue || hp.HasValue || value.HasValue || floors.HasValue)
         {
             var mParts = new List<string>();
-            if (pwin.HasValue) mParts.Add(zh ? $"胜率 {pwin.Value * 100:0.1}%" : $"PWin {pwin.Value * 100:0.1}%");
+            if (pwin.HasValue) mParts.Add(zh ? $"胜率 {pwin.Value * 100:0.0}%" : $"PWin {pwin.Value * 100:0.0}%");
             if (value.HasValue) mParts.Add($"V {value.Value:+0.000;-0.000;0.000}");
             if (hp.HasValue) mParts.Add(zh ? $"预计战后HP {hp.Value * 100:0}%" : $"Post-HP {hp.Value * 100:0}%");
-            if (floors.HasValue) mParts.Add(zh ? $"余 {floors.Value:0.1} 层" : $"{floors.Value:0.1} fl left");
+            if (floors.HasValue) mParts.Add(zh ? $"余 {floors.Value:0.0} 层" : $"{floors.Value:0.0} fl left");
             intent.AppendLine((zh ? "标量估值：" : "Scalars: ") + string.Join(" · ", mParts));
         }
 
@@ -284,28 +284,28 @@ public static class LearningCoach
         string stochTag = stoch ? (zh ? "（含抽牌/随机过渡）" : " (stochastic)") : (zh ? "（确定性过渡）" : " (deterministic)");
 
         string summaryLine = agreed
-            ? (zh ? $"{badge}｜{where}【{hLabel}】({hProb * 100:0}%) 胜率 {dPw * 100:+0.1;-0.1;0.0}%"
-                  : $"{badge} | {where} [{hLabel}] ({hProb * 100:0}%) PWin {dPw * 100:+0.1;-0.1;0.0}%")
-            : (zh ? $"{badge}｜{where} 选【{hLabel}】(#{rank},{hProb * 100:0}%) vs 首选【{tLabel}】({tProb * 100:0}%)｜胜率 {dPw * 100:+0.1;-0.1;0.0}%"
-                  : $"{badge} | {where} chose [{hLabel}] (#{rank},{hProb * 100:0}%) vs Top [{tLabel}] ({tProb * 100:0}%) | PWin {dPw * 100:+0.1;-0.1;0.0}%");
+            ? (zh ? $"{badge}｜{where}【{hLabel}】({hProb * 100:0}%) 胜率 {dPw * 100:+0.0;-0.0;0.0}%"
+                  : $"{badge} | {where} [{hLabel}] ({hProb * 100:0}%) PWin {dPw * 100:+0.0;-0.0;0.0}%")
+            : (zh ? $"{badge}｜{where} 选【{hLabel}】(#{rank},{hProb * 100:0}%) vs 首选【{tLabel}】({tProb * 100:0}%)｜胜率 {dPw * 100:+0.0;-0.0;0.0}%"
+                  : $"{badge} | {where} chose [{hLabel}] (#{rank},{hProb * 100:0}%) vs Top [{tLabel}] ({tProb * 100:0}%) | PWin {dPw * 100:+0.0;-0.0;0.0}%");
 
         StringBuilder detail = new StringBuilder();
         detail.AppendLine($"{badge} · {where} {stochTag}");
         detail.AppendLine(zh
-            ? $"你的选择：【{hLabel}】（策略第 #{rank}，概率 {hProb * 100:0.1}%，Δlogit {hDz:+0.00;-0.00;0.00}）"
-            : $"Your move: [{hLabel}] (rank #{rank}, prob {hProb * 100:0.1}%, Δlogit {hDz:+0.00;-0.00;0.00})");
+            ? $"你的选择：【{hLabel}】（策略第 #{rank}，概率 {hProb * 100:0.0}%，Δlogit {hDz:+0.00;-0.00;0.00}）"
+            : $"Your move: [{hLabel}] (rank #{rank}, prob {hProb * 100:0.0}%, Δlogit {hDz:+0.00;-0.00;0.00})");
         if (!agreed)
         {
             detail.AppendLine(zh
-                ? $"模型首选：【{tLabel}】（概率 {tProb * 100:0.1}%）"
-                : $"AI Top-1:  [{tLabel}] (prob {tProb * 100:0.1}%)");
+                ? $"模型首选：【{tLabel}】（概率 {tProb * 100:0.0}%）"
+                : $"AI Top-1:  [{tLabel}] (prob {tProb * 100:0.0}%)");
         }
         detail.Append(zh
-            ? $"实测估值变化：胜率 {prevPw * 100:0.1}% → {curPw * 100:0.1}% ({dPw * 100:+0.1;-0.1;0.0}%)｜V {dVal:+0.000;-0.000;0.000}｜下限q10 {dQ10:+0.00;-0.00;0.00}"
-            : $"Realized shift: PWin {prevPw * 100:0.1}% -> {curPw * 100:0.1}% ({dPw * 100:+0.1;-0.1;0.0}%) | V {dVal:+0.000;-0.000;0.000} | q10 {dQ10:+0.00;-0.00;0.00}");
+            ? $"实测估值变化：胜率 {prevPw * 100:0.0}% → {curPw * 100:0.0}% ({dPw * 100:+0.0;-0.0;0.0}%)｜V {dVal:+0.000;-0.000;0.000}｜下限q10 {dQ10:+0.00;-0.00;0.00}"
+            : $"Realized shift: PWin {prevPw * 100:0.0}% -> {curPw * 100:0.0}% ({dPw * 100:+0.0;-0.0;0.0}%) | V {dVal:+0.000;-0.000;0.000} | q10 {dQ10:+0.00;-0.00;0.00}");
         if (Math.Abs(dCol) >= 0.01)
         {
-            detail.Append(zh ? $"｜崩盘尾 {dCol * 100:+0.1;-0.1;0.0}%" : $" | collapse {dCol * 100:+0.1;-0.1;0.0}%");
+            detail.Append(zh ? $"｜崩盘尾 {dCol * 100:+0.0;-0.0;0.0}%" : $" | collapse {dCol * 100:+0.0;-0.0;0.0}%");
         }
         if (dHp.HasValue)
         {
@@ -350,7 +350,7 @@ public static class LearningCoach
             : "[POST-MOVE REVIEW: Analyze this divergence between the player and SpireNet]");
         sb.AppendLine(review.DetailText);
         sb.AppendLine(zh
-            ? $"请直接回答：1) 玩家选择【{review.HumanLabel}】相比模型首选【{review.TopLabel}】的核心漏洞或隐含代价是什么（为什么 Δlogit={review.HumanDeltaLogit:0.00}、胜率变化 {review.DeltaPwin * 100:+0.1;-0.1;0.0}%）？2) 什么局面下玩家的选择反而是对的？3) 提炼一条高阶玩家可直接记住的通用判据。"
+            ? $"请直接回答：1) 玩家选择【{review.HumanLabel}】相比模型首选【{review.TopLabel}】的核心漏洞或隐含代价是什么（为什么 Δlogit={review.HumanDeltaLogit:0.00}、胜率变化 {review.DeltaPwin * 100:+0.0;-0.0;0.0}%）？2) 什么局面下玩家的选择反而是对的？3) 提炼一条高阶玩家可直接记住的通用判据。"
             : $"Answer directly: 1) What concrete flaw or hidden cost separates [{review.HumanLabel}] from [{review.TopLabel}]? 2) Under what condition would the player's line be superior? 3) Give one reusable grandmaster heuristic.");
         if (!string.IsNullOrEmpty(review.DecisionPrompt))
         {
@@ -382,17 +382,17 @@ public static class LearningCoach
             double cfFl = ReadDouble(c["cf_floors"]);
             bool isBase = c["is_baseline"]?.GetValue<bool>() == true;
             double? eff100g = ReadNullableDouble(c["pwin_per_100g"]);
-            string gStr = eff100g.HasValue ? $" ({eff100g.Value:+0.1;-0.1;0.0}%/100G)" : "";
+            string gStr = eff100g.HasValue ? $" ({eff100g.Value:+0.0;-0.0;0.0}%/100G)" : "";
             if (zh)
             {
-                string delta = isBase ? "基准" : $"胜率 {dPw * 100:+0.1;-0.1;0.0}% · 下限q10 {dQ10:+0.00;-0.00;0.00}{gStr}";
-                sb.AppendLine($"  • {name} (策略{pol * 100:0}%) → {cfPw * 100:0.1}% [{delta}] · 余{cfFl:0.1}层");
+                string delta = isBase ? "基准" : $"胜率 {dPw * 100:+0.0;-0.0;0.0}% · 下限q10 {dQ10:+0.00;-0.00;0.00}{gStr}";
+                sb.AppendLine($"  • {name} (策略{pol * 100:0}%) → {cfPw * 100:0.0}% [{delta}] · 余{cfFl:0.0}层");
             }
             else
             {
                 double cfQ10 = ReadDouble(c["cf_q10"]);
-                string delta = isBase ? "base" : $"ΔPWin {dPw * 100:+0.1;-0.1;0.0}%, q10={cfQ10:+0.00;-0.00;0.00} (Δq10 {dQ10:+0.00;-0.00;0.00}){gStr}";
-                sb.AppendLine($"  • {name} (pol {pol * 100:0.1}%) -> CF_PWin {cfPw * 100:0.1}% [{delta}] · {cfFl:0.1} fl");
+                string delta = isBase ? "base" : $"ΔPWin {dPw * 100:+0.0;-0.0;0.0}%, q10={cfQ10:+0.00;-0.00;0.00} (Δq10 {dQ10:+0.00;-0.00;0.00}){gStr}";
+                sb.AppendLine($"  • {name} (pol {pol * 100:0.0}%) -> CF_PWin {cfPw * 100:0.0}% [{delta}] · {cfFl:0.0} fl");
             }
         }
         return sb.ToString().TrimEnd();
@@ -431,12 +431,12 @@ public static class LearningCoach
                     if (zh)
                     {
                         string role = DescribeCausalZh(group, dm, fl);
-                        sb.AppendLine($"  • {lbl}：{role} (Δz {dm:+0.00;-0.00;0.00}, 屏蔽后Δ胜率 {dpw * 100:+0.1;-0.1;0.0}%)");
+                        sb.AppendLine($"  • {lbl}：{role} (Δz {dm:+0.00;-0.00;0.00}, 屏蔽后Δ胜率 {dpw * 100:+0.0;-0.0;0.0}%)");
                     }
                     else
                     {
                         string role = DescribeCausalEn(group, dm, fl);
-                        sb.AppendLine($"  • {lbl}: {role} (Δmargin={dm:+0.00;-0.00;0.00}, ΔPWin={dpw * 100:+0.1;-0.1;0.0}%)");
+                        sb.AppendLine($"  • {lbl}: {role} (Δmargin={dm:+0.00;-0.00;0.00}, ΔPWin={dpw * 100:+0.0;-0.0;0.0}%)");
                     }
                 }
             }
@@ -473,16 +473,16 @@ public static class LearningCoach
         {
             return group switch
             {
-                "hp_budget" => $"低血线支撑首选（满血时首选优势缩小 {dm:0.2}）",
-                "deck_core" => $"现有牌组协同支撑首选（去核心牌后优势缩小 {dm:0.2}）",
-                _ => $"支撑首选（屏蔽后优势缩小 {dm:0.2}）",
+                "hp_budget" => $"低血线支撑首选（满血时首选优势缩小 {dm:0.00}）",
+                "deck_core" => $"现有牌组协同支撑首选（去核心牌后优势缩小 {dm:0.00}）",
+                _ => $"支撑首选（屏蔽后优势缩小 {dm:0.00}）",
             };
         }
         return group switch
         {
-            "hp_budget" => $"低血线其实拉向次选（满血时首选优势再扩 {-dm:0.2}，但首选硬顶血线压力仍胜出）",
-            "deck_core" => $"偏泛用/独立价值（去现有核心牌后首选优势反扩 {-dm:0.2}，并非依赖现有流派）",
-            _ => $"拉向次选（屏蔽后首选优势反扩 {-dm:0.2}，但被首选硬压过）",
+            "hp_budget" => $"低血线其实拉向次选（满血时首选优势再扩 {-dm:0.00}，但首选硬顶血线压力仍胜出）",
+            "deck_core" => $"偏泛用/独立价值（去现有核心牌后首选优势反扩 {-dm:0.00}，并非依赖现有流派）",
+            _ => $"拉向次选（屏蔽后首选优势反扩 {-dm:0.00}，但被首选硬压过）",
         };
     }
 
@@ -501,16 +501,16 @@ public static class LearningCoach
         {
             return group switch
             {
-                "hp_budget" => $"low-HP pressure supports Top1 (at full HP, Top1 margin shrinks by {dm:0.2})",
-                "deck_core" => $"existing deck synergy supports Top1 (removing non-basic deck shrinks Top1 margin by {dm:0.2})",
-                _ => $"supports Top1 (removing this shrinks Top1 margin by {dm:0.2})",
+                "hp_budget" => $"low-HP pressure supports Top1 (at full HP, Top1 margin shrinks by {dm:0.00})",
+                "deck_core" => $"existing deck synergy supports Top1 (removing non-basic deck shrinks Top1 margin by {dm:0.00})",
+                _ => $"supports Top1 (removing this shrinks Top1 margin by {dm:0.00})",
             };
         }
         return group switch
         {
-            "hp_budget" => $"low HP actually pulls toward Alt (at full HP, Top1 lead widens by +{-dm:0.2}; Top1 wins despite low HP)",
-            "deck_core" => $"standalone value, NOT deck synergy (removing non-basic deck cards WIDENS Top1 lead by +{-dm:0.2}; existing deck actually pulled toward Alt)",
-            _ => $"pulls toward Alt (removing this WIDENS Top1 lead by +{-dm:0.2}; Top1 overcomes this factor)",
+            "hp_budget" => $"low HP actually pulls toward Alt (at full HP, Top1 lead widens by +{-dm:0.00}; Top1 wins despite low HP)",
+            "deck_core" => $"standalone value, NOT deck synergy (removing non-basic deck cards WIDENS Top1 lead by +{-dm:0.00}; existing deck actually pulled toward Alt)",
+            _ => $"pulls toward Alt (removing this WIDENS Top1 lead by +{-dm:0.00}; Top1 overcomes this factor)",
         };
     }
 
@@ -660,8 +660,8 @@ public static class LearningCoach
                 ? $"牌组 {ReadInt(dk["deck_size"], player.Deck.Cards.Count)} 张（攻{ReadInt(dk["attacks"], 0)} / 技{ReadInt(dk["skills"], 0)} / 能{ReadInt(dk["powers"], 0)} / 状态诅咒{ReadInt(dk["curses_statuses"], 0)}），基础打防 {ReadInt(dk["basic_strikes"], 0)}/{ReadInt(dk["basic_defends"], 0)}，均费 {ReadDouble(dk["avg_cost"]):0.00}。"
                 : $"Deck {ReadInt(dk["deck_size"], player.Deck.Cards.Count)} ({ReadInt(dk["attacks"], 0)}A/{ReadInt(dk["skills"], 0)}S/{ReadInt(dk["powers"], 0)}P), basics {ReadInt(dk["basic_strikes"], 0)}/{ReadInt(dk["basic_defends"], 0)}, avg cost {ReadDouble(dk["avg_cost"]):0.00}.");
             sb.Append(zh
-                ? $"5张起手卡手率：0防 {ReadDouble(dk["p_brick_no_block_5"]) * 100:0.1}%｜0攻 {ReadDouble(dk["p_brick_no_attack_5"]) * 100:0.1}%"
-                : $"5-card brick odds: 0-block {ReadDouble(dk["p_brick_no_block_5"]) * 100:0.1}% | 0-attack {ReadDouble(dk["p_brick_no_attack_5"]) * 100:0.1}%");
+                ? $"5张起手卡手率：0防 {ReadDouble(dk["p_brick_no_block_5"]) * 100:0.0}%｜0攻 {ReadDouble(dk["p_brick_no_attack_5"]) * 100:0.0}%"
+                : $"5-card brick odds: 0-block {ReadDouble(dk["p_brick_no_block_5"]) * 100:0.0}% | 0-attack {ReadDouble(dk["p_brick_no_attack_5"]) * 100:0.0}%");
             if (remPrice > 0) sb.Append(zh ? $"｜下次删牌 {remPrice}G" : $" | next removal {remPrice}G");
             if (weakRem >= 0) sb.Append(zh ? $"｜弱怪池余 {weakRem}" : $" | weak pool {weakRem}");
             sb.AppendLine();
@@ -854,7 +854,7 @@ public static class LearningCoach
                 }
                 if (cf["pile_forecast"] is JsonObject pf)
                 {
-                    sb.AppendLine($"NextHandHypergeom: draw={ReadInt(pf["draw_n"], 0)}, discard={ReadInt(pf["discard_n"], 0)}, reshuffle={pf["reshuffle_imminent"]}, P(>=1 blk)={ReadDouble(pf["p_ge1_block"]):0.00}, P(>=1 atk)={ReadDouble(pf["p_ge1_attack"]):0.00}, P(status)={ReadDouble(pf["p_ge1_status"]):0.00}, E[blk]={ReadDouble(pf["e_block"]):0.1}, E[dmg]={ReadDouble(pf["e_damage"]):0.1}");
+                    sb.AppendLine($"NextHandHypergeom: draw={ReadInt(pf["draw_n"], 0)}, discard={ReadInt(pf["discard_n"], 0)}, reshuffle={pf["reshuffle_imminent"]}, P(>=1 blk)={ReadDouble(pf["p_ge1_block"]):0.00}, P(>=1 atk)={ReadDouble(pf["p_ge1_attack"]):0.00}, P(status)={ReadDouble(pf["p_ge1_status"]):0.00}, E[blk]={ReadDouble(pf["e_block"]):0.0}, E[dmg]={ReadDouble(pf["e_damage"]):0.0}");
                 }
             }
         }
@@ -883,10 +883,10 @@ public static class LearningCoach
                 int row = ReadInt(a?["row"], -1);
                 bool banned = a?["banned"]?.GetValue<bool>() == true;
                 double pr = ReadDouble(a?["prob"]);
-                sb.AppendLine($"  - {LabelFor(row, labels, "?")}: prob={pr * 100:0.1}%, Δlogit={ReadDouble(a?["delta_logit"]):+0.00;-0.00;0.00}" + (banned ? " [BANNED]" : ""));
+                sb.AppendLine($"  - {LabelFor(row, labels, "?")}: prob={pr * 100:0.0}%, Δlogit={ReadDouble(a?["delta_logit"]):+0.00;-0.00;0.00}" + (banned ? " [BANNED]" : ""));
             }
         }
-        sb.AppendLine($"SpireNetScalars: P(Win)={(ReadNullableDouble(reply["pwin"]) is double pwS ? $"{pwS * 100:0.1}%" : "?")}, V={ReadNullableDouble(reply["value"])?.ToString("+0.000;-0.000;0.000") ?? "?"}, PostCombatHP={(ReadNullableDouble(reply["hp_pred"]) is double hpS ? $"{hpS * 100:0.0}%" : "n/a")}, FloorsLeft={ReadNullableDouble(reply["floors_pred"])?.ToString("0.1") ?? "?"}");
+        sb.AppendLine($"SpireNetScalars: P(Win)={(ReadNullableDouble(reply["pwin"]) is double pwS ? $"{pwS * 100:0.0}%" : "?")}, V={ReadNullableDouble(reply["value"])?.ToString("+0.000;-0.000;0.000") ?? "?"}, PostCombatHP={(ReadNullableDouble(reply["hp_pred"]) is double hpS ? $"{hpS * 100:0.0}%" : "n/a")}, FloorsLeft={ReadNullableDouble(reply["floors_pred"])?.ToString("0.0") ?? "?"}");
         sb.AppendLine(policy.Prompt);
 
         if (explainReply != null)

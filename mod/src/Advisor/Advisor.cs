@@ -43,6 +43,7 @@ public sealed class AdvisorLoop : IDisposable
     private long _learningRenderedSerial = -1;
     private long _learningKimiPromptSerial = -1;
     private int _learningRequest;
+    private bool _kimiForDivergence;
     private CancellationTokenSource? _kimiCts;
     private JsonObject? _explainReply;
     private long _explainSerial = -1;
@@ -1294,6 +1295,13 @@ public sealed class AdvisorLoop : IDisposable
         }
         if (ex["ok"]?.GetValue<bool>() != true)
         {
+            Log.Warn("explain request failed: " + ((string?)ex["error"] ?? "unknown"));
+            if (_explainRequestedSerial == serial)
+            {
+                _explainRequestedSerial = -1;
+            }
+            _learningRenderedSerial = -1;
+            RenderLearning();
             return;
         }
         _explainReply = ex;
@@ -1660,7 +1668,13 @@ public sealed class AdvisorLoop : IDisposable
         if (_learningKimiPromptSerial != _serial)
         {
             _learningKimiPromptSerial = _serial;
-            _learning.SetDecisionChangedResetKimi();
+            if (!_kimiForDivergence)
+            {
+                _learningRequest++;
+                try { _kimiCts?.Cancel(); _kimiCts?.Dispose(); } catch { }
+                _kimiCts = null;
+                _learning.SetDecisionChangedResetKimi();
+            }
         }
         _learning.SetExplanation(explanation, deepPending);
         _learningRenderedSerial = _serial;
@@ -1700,6 +1714,7 @@ public sealed class AdvisorLoop : IDisposable
         try { _kimiCts?.Cancel(); _kimiCts?.Dispose(); } catch { }
         CancellationTokenSource cts = new CancellationTokenSource();
         _kimiCts = cts;
+        _kimiForDivergence = reviewDivergence;
         int request = ++_learningRequest;
         _learning.SetKimiBusy(deep);
         try
@@ -1732,23 +1747,32 @@ public sealed class AdvisorLoop : IDisposable
                                 partial);
                         }
                     }).CallDeferred();
-                });
-            if (request == _learningRequest && !cts.IsCancellationRequested)
+                }).ConfigureAwait(false);
+            Callable.From(() =>
             {
-                _learning.SetKimiResult(text);
-            }
+                if (request == _learningRequest && !cts.IsCancellationRequested)
+                {
+                    _kimiForDivergence = false;
+                    _learning.SetKimiResult(text);
+                }
+            }).CallDeferred();
         }
         catch (OperationCanceledException)
         {
-            // Superseded by a newer coaching request.
+            // Superseded by a newer decision or coaching request.
         }
         catch (Exception e)
         {
             Log.Warn("Kimi explanation failed: " + e.Message);
-            if (request == _learningRequest)
+            string errMsg = (Labels.Chinese ? "Kimi 请求失败：" : "Kimi request failed: ") + e.Message;
+            Callable.From(() =>
             {
-                _learning.SetKimiError((Labels.Chinese ? "Kimi 请求失败：" : "Kimi request failed: ") + e.Message);
-            }
+                if (request == _learningRequest)
+                {
+                    _kimiForDivergence = false;
+                    _learning.SetKimiError(errMsg);
+                }
+            }).CallDeferred();
         }
     }
 

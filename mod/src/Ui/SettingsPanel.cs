@@ -352,19 +352,30 @@ public sealed class SettingsPanel
             idx => idx == 0 ? (zh ? "跟随上局" : "Follow Last") : $"A{idx - 1}");
 
         AddSectionHeader(body, zh ? "学习模式 / Kimi 高阶教练" : "Learning Mode / Kimi Coach");
+        Label? privacy = null;
+        Action refreshKimiCredStatus = () =>
+        {
+            if (privacy == null) return;
+            Learning.KimiEndpoint epCheck = Learning.KimiClient.ResolveEndpoint(_cfg);
+            string epState = epCheck.HasKey
+                ? (zh ? $"当前凭据来源：{epCheck.Source}（已就绪，模型 {epCheck.Model}）" : $"Credentials: {epCheck.Source} (ready, {epCheck.Model})")
+                : (zh ? "当前未检测到 Token（仅用本地分布/反事实）" : "No token detected (local analytics still active)");
+            privacy.Text = epState + " · " + (zh ? "仅手动点击 Kimi 按钮时发送公开局面，绝不自动扣费。" : "Sent only on manual click; never auto-uploads.");
+            privacy.AddThemeColorOverride("font_color", epCheck.HasKey ? Hud.Good : Hud.Muted);
+        };
         AddTextRow(body, zh ? "Kimi Base URL" : "Kimi Base URL",
             () => _cfg.KimiBaseUrl,
-            v => _cfg.KimiBaseUrl = v.TrimEnd('/'),
+            v => { _cfg.KimiBaseUrl = v.TrimEnd('/'); refreshKimiCredStatus(); },
             secret: false,
             placeholder: zh ? "留空默认 Moonshot / ~/.kimi" : "Empty = Moonshot / ~/.kimi");
         AddTextRow(body, zh ? "Kimi API Token" : "Kimi API Token",
             () => _cfg.KimiApiKey,
-            v => _cfg.KimiApiKey = v,
+            v => { _cfg.KimiApiKey = v; refreshKimiCredStatus(); },
             secret: true,
             placeholder: zh ? "留空读环境变量或 ~/.kimi" : "Empty = env or ~/.kimi");
         AddTextRow(body, zh ? "Kimi 模型" : "Kimi Model",
             () => _cfg.KimiModel,
-            v => _cfg.KimiModel = v,
+            v => { _cfg.KimiModel = v; refreshKimiCredStatus(); },
             secret: false,
             placeholder: "kimi-k3");
         HBoxContainer kimiModeRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
@@ -373,14 +384,10 @@ public sealed class SettingsPanel
         AddTogglePill(kimiModeRow, zh ? "默认深度推演(思考模式)" : "Default Deep Think",
             () => string.Equals(_cfg.KimiThinkingMode, "deep", StringComparison.OrdinalIgnoreCase),
             v => { _cfg.KimiThinkingMode = v ? "deep" : "fast"; NotifyChanged(immediateSave: true); });
-        Learning.KimiEndpoint epCheck = Learning.KimiClient.ResolveEndpoint(_cfg);
-        string epState = epCheck.HasKey
-            ? (zh ? $"当前凭据来源：{epCheck.Source}（已就绪）" : $"Credentials: {epCheck.Source} (ready)")
-            : (zh ? "当前未检测到 Token（仅用本地分布/反事实）" : "No token detected (local analytics still active)");
-        Label privacy = MakeLabel(body,
-            epState + " · " + (zh ? "仅手动点击 Kimi 按钮时发送公开局面，绝不自动扣费。" : "Sent only on manual click; never auto-uploads."),
-            12, epCheck.HasKey ? Hud.Good : Hud.Muted);
+        privacy = MakeLabel(body, "", 12, Hud.Muted);
         privacy.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        _refreshers.Add(refreshKimiCredStatus);
+        refreshKimiCredStatus();
         Button getToken = MakeButton(body, zh ? "🌐 打开 Kimi API 控制台" : "🌐 Open Kimi API Console", 12,
             new Color(Hud.Gold, 0.10f), new Color(Hud.Gold, 0.50f), Hud.Gold);
         getToken.Pressed += () => OS.ShellOpen("https://platform.kimi.com/console/api-keys");

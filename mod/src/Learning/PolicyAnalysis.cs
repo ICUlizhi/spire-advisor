@@ -168,8 +168,8 @@ public sealed class PolicyAnalysis
             result.Sparkline = BuildSparkline(vd["hist12"] as JsonArray);
 
             result.ValueDistSummary = zh
-                ? $"估值分布【{result.RiskTag}】 {result.Sparkline}\n中位 {q50:+0.00;-0.00;0.00}（下限q10 {q10:+0.00;-0.00;0.00} / 上限q90 {q90:+0.00;-0.00;0.00}，σ={std:0.00}）｜崩盘尾 P(V<0)={pcol * 100:0.1}%｜CVaR10={cvar10:+0.00;-0.00;0.00}"
-                : $"Value Dist [{result.RiskTag}] {result.Sparkline}\nmed {q50:+0.00;-0.00;0.00} (q10 {q10:+0.00;-0.00;0.00}..q90 {q90:+0.00;-0.00;0.00}, σ={std:0.00}) | collapse P(V<0)={pcol * 100:0.1}% | CVaR10={cvar10:+0.00;-0.00;0.00}";
+                ? $"估值分布【{result.RiskTag}】 {result.Sparkline}\n中位 {q50:+0.00;-0.00;0.00}（下限q10 {q10:+0.00;-0.00;0.00} / 上限q90 {q90:+0.00;-0.00;0.00}，σ={std:0.00}）｜崩盘尾 P(V<0)={pcol * 100:0.0}%｜CVaR10={cvar10:+0.00;-0.00;0.00}"
+                : $"Value Dist [{result.RiskTag}] {result.Sparkline}\nmed {q50:+0.00;-0.00;0.00} (q10 {q10:+0.00;-0.00;0.00}..q90 {q90:+0.00;-0.00;0.00}, σ={std:0.00}) | collapse P(V<0)={pcol * 100:0.0}% | CVaR10={cvar10:+0.00;-0.00;0.00}";
 
             promptSb.AppendLine($"HL-Gauss Value Distribution (51 bins [-0.5, 2.5]): risk_profile={risk}, mean={mean:0.000}, std={std:0.000}, skew={skew:0.00}, q10={q10:0.000}, q50={q50:0.000}, q90={q90:0.000}, P(V<0)={pcol:0.000}, CVaR10={cvar10:0.000}");
         }
