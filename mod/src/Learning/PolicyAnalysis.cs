@@ -255,6 +255,8 @@ public sealed class PolicyAnalysis
             Verb.Proceed => zh ? "推进" : "Proceed",
             Verb.ChooseOption when d.Kind == DecisionKind.Rest => zh ? "火堆分配" : "Rest",
             Verb.ChooseOption when d.Kind == DecisionKind.Shop => zh ? "商店投资" : "Shop",
+            Verb.ChooseOption when d.Kind == DecisionKind.Treasure => zh ? "拿取遗物" : "Take Relic",
+            Verb.ChooseOption when d.Kind == DecisionKind.Bundle => zh ? "拿取卡包" : "Take Bundle",
             _ => zh ? "其他动作" : "Other",
         };
     }

@@ -5,11 +5,14 @@ using System.Text;
 using System.Text.Json.Nodes;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
+using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Runs;
 using SpireAdvisor.Decisions;
 using SpireHost.Driver;
@@ -879,31 +882,36 @@ public static class LearningCoach
                 .Select(g => g.Count() > 1 ? $"{g.Key}x{g.Count()}" : g.Key);
             sb.AppendLine("Deck: " + string.Join(", ", deckCounts));
 
-            // Relics with short descriptions
+            // Relics with live formatted DynamicDescription
             sb.AppendLine("Relics: " + string.Join("; ", p.Relics.Select(r =>
             {
-                string desc = CardOrItemRawText("relics", r.Id.Entry);
+                string desc = FormatRelicDesc(r);
                 return desc.Length > 0 ? $"{CleanText(r.Title)}({desc})" : CleanText(r.Title);
             })));
 
-            // Potions with descriptions
+            // Potions with live formatted DynamicDescription
             var pots = p.PotionSlots.Where(pt => pt != null).Select(pt =>
             {
-                string desc = CardOrItemRawText("potions", pt!.Id.Entry);
-                return desc.Length > 0 ? $"{CleanText(pt.Title)}({desc})" : CleanText(pt.Title);
+                string desc = FormatPotionDesc(pt!);
+                return desc.Length > 0 ? $"{CleanText(pt!.Title)}({desc})" : CleanText(pt!.Title);
             }).ToList();
             sb.AppendLine("Potions: " + (pots.Count > 0 ? string.Join("; ", pots) : "None"));
         }
 
-        // Collect unique cards on screen (hand / offers / choices) to supply EXACT STS2 card texts (prevents LLM hallucination!)
+        // Collect unique on-screen cards/relics/potions/event options with REAL STS2 formatted texts (prevents LLM hallucination!)
         var cardGlossary = new Dictionary<string, string>(StringComparer.Ordinal);
-        void AddCardGloss(CardModel? c)
+        void AddCardGloss(CardModel? c, PileType pileType = PileType.None, bool includeUpgrade = false)
         {
             if (c == null) return;
             string nm = Labels.Card(c);
             if (cardGlossary.ContainsKey(nm)) return;
-            string txt = FormatCardText(c);
+            string txt = FormatCardText(c, pileType, includeUpgrade);
             if (txt.Length > 0) cardGlossary[nm] = txt;
+        }
+        void AddEntryGloss(string name, string desc)
+        {
+            if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(desc) || cardGlossary.ContainsKey(name)) return;
+            cardGlossary[name] = desc;
         }
 
         if (d.Context is CombatContext cc && run != null && run.Players.Count > 0)
@@ -922,7 +930,7 @@ public static class LearningCoach
                 }
                 sb.AppendLine("Hand: " + string.Join(", ", pcs.Hand.Cards.Select(c =>
                 {
-                    AddCardGloss(c);
+                    AddCardGloss(c, PileType.Hand);
                     return $"{Labels.Card(c)}[{EnergyCost(c)}E]";
                 })));
                 sb.AppendLine($"DrawPile ({pcs.DrawPile.Cards.Count}): " + string.Join(", ", pcs.DrawPile.Cards.GroupBy(Labels.Card).Select(g => g.Count() > 1 ? $"{g.Key}x{g.Count()}" : g.Key)));
@@ -966,16 +974,76 @@ public static class LearningCoach
         }
         else
         {
+            bool isUpgradeSelect = d.Context is CardSelectContext csc
+                && (csc.Kind == CardSelectKind.DeckUpgrade || csc.Kind == CardSelectKind.HandUpgrade);
             foreach (LegalAction a in d.Actions)
             {
-                if (a.Source.Kind == RefKind.Card) AddCardGloss(a.Source.Card);
+                switch (a.Source.Kind)
+                {
+                    case RefKind.Card:
+                        AddCardGloss(a.Source.Card, PileType.None, includeUpgrade: isUpgradeSelect);
+                        break;
+                    case RefKind.ShopEntry:
+                    {
+                        MerchantEntry se = a.Source.ShopEntry;
+                        if (se is MerchantCardEntry mce && mce.CreationResult?.Card != null)
+                        {
+                            AddCardGloss(mce.CreationResult.Card, PileType.None);
+                        }
+                        else if (se is MerchantRelicEntry mre && mre.Model != null)
+                        {
+                            AddEntryGloss(CleanText(mre.Model.Title) + $" ({mre.Cost}G)", FormatRelicDesc(mre.Model));
+                        }
+                        else if (se is MerchantPotionEntry mpe && mpe.Model != null)
+                        {
+                            AddEntryGloss(CleanText(mpe.Model.Title) + $" ({mpe.Cost}G)", FormatPotionDesc(mpe.Model));
+                        }
+                        break;
+                    }
+                    case RefKind.TreasureRelic:
+                    {
+                        RelicModel rel = a.Source.Relic;
+                        AddEntryGloss(CleanText(rel.Title), FormatRelicDesc(rel));
+                        break;
+                    }
+                    case RefKind.Bundle:
+                    {
+                        if (a.Source.Object is IReadOnlyList<CardModel> bundleCards)
+                        {
+                            foreach (CardModel bc in bundleCards) AddCardGloss(bc, PileType.None);
+                        }
+                        break;
+                    }
+                    case RefKind.EventOption:
+                    {
+                        EventOption eo = a.Source.EventOption;
+                        string eDesc = CleanText(eo.Description);
+                        if (eDesc != "?" && eDesc.Length > 0)
+                        {
+                            AddEntryGloss($"EventOption {a.Source.Index + 1} ({CleanText(eo.Title)})", eDesc);
+                        }
+                        break;
+                    }
+                    case RefKind.Reward:
+                    {
+                        if (a.Source.Reward is RelicReward rr && rr.Relic != null)
+                        {
+                            AddEntryGloss(CleanText(rr.Relic.Title), FormatRelicDesc(rr.Relic));
+                        }
+                        else if (a.Source.Reward is PotionReward pr && pr.Potion != null)
+                        {
+                            AddEntryGloss(CleanText(pr.Potion.Title), FormatPotionDesc(pr.Potion));
+                        }
+                        break;
+                    }
+                }
             }
         }
 
         if (cardGlossary.Count > 0)
         {
-            sb.AppendLine("ExactCardTexts (do NOT contradict these):");
-            foreach (var kv in cardGlossary.Take(14))
+            sb.AppendLine("ExactOnScreenTexts (live STS2 formatted descriptions; do NOT contradict these):");
+            foreach (var kv in cardGlossary.Take(16))
             {
                 sb.AppendLine($"  - {kv.Key}: {kv.Value}");
             }
@@ -1052,16 +1120,55 @@ public static class LearningCoach
         }
     }
 
-    private static string FormatCardText(CardModel card)
+    private static string FormatRelicDesc(RelicModel relic)
     {
-        string raw = CardOrItemRawText("cards", card.Id.Entry);
-        var vals = new List<string>();
-        int dmg = BaseVar(card, "Damage");
-        int blk = BaseVar(card, "Block");
-        if (dmg > 0) vals.Add($"Dmg={dmg}");
-        if (blk > 0) vals.Add($"Blk={blk}");
-        string numPrefix = vals.Count > 0 ? $"[{string.Join(",", vals)}] " : "";
-        return (numPrefix + raw).Trim();
+        try
+        {
+            string dyn = CleanText(relic.DynamicDescription);
+            if (dyn.Length > 0 && dyn != "?") return dyn;
+        }
+        catch { }
+        return CardOrItemRawText("relics", relic.Id.Entry);
+    }
+
+    private static string FormatPotionDesc(PotionModel potion)
+    {
+        try
+        {
+            string dyn = CleanText(potion.DynamicDescription);
+            if (dyn.Length > 0 && dyn != "?") return dyn;
+        }
+        catch { }
+        return CardOrItemRawText("potions", potion.Id.Entry);
+    }
+
+    private static string FormatCardText(CardModel card, PileType pileType = PileType.None, bool includeUpgradePreview = false)
+    {
+        string body = "";
+        try
+        {
+            string formatted = card.GetDescriptionForPile(pileType, null);
+            if (!string.IsNullOrWhiteSpace(formatted)) body = StripMarkup(formatted);
+        }
+        catch { }
+        if (string.IsNullOrEmpty(body))
+        {
+            body = CardOrItemRawText("cards", card.Id.Entry);
+        }
+        string costPrefix = $"[{EnergyCost(card)}E] ";
+        if (includeUpgradePreview)
+        {
+            try
+            {
+                string upg = StripMarkup(card.GetDescriptionForUpgradePreview());
+                if (!string.IsNullOrWhiteSpace(upg) && upg != body)
+                {
+                    return $"{costPrefix}{body} (Upgrade+: {upg})".Trim();
+                }
+            }
+            catch { }
+        }
+        return (costPrefix + body).Trim();
     }
 
     private static string StripMarkup(string raw)
@@ -1121,17 +1228,6 @@ public static class LearningCoach
     private static int EnergyCost(CardModel card)
     {
         try { return Math.Max(0, card.EnergyCost.GetWithModifiers(CostModifiers.Local)); }
-        catch { return 0; }
-    }
-
-    private static int BaseVar(CardModel card, string name)
-    {
-        try
-        {
-            dynamic vars = card.DynamicVars;
-            dynamic value = name == "Damage" ? vars.Damage : vars.Block;
-            return Math.Max(0, (int)value.BaseValue);
-        }
         catch { return 0; }
     }
 

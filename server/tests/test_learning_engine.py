@@ -707,6 +707,114 @@ class TestEndToEndLearningEngineAndTCP(unittest.TestCase):
         self.assertEqual(len(shop_gold), 1)
         self.assertEqual(shop_gold[0]["probe_mode"], "gold_rich")
 
+    def test_treasure_bundle_counterfactuals_and_uxguard_margin(self) -> None:
+        vh, ch = int(self.vocab.hash), int(self.catalog.hash)
+        silent = self._id("character", "SILENT")
+        strike = self._id("card", "STRIKE_SILENT")
+        defend = self._id("card", "DEFEND_SILENT")
+        blade = self._id("card", "BLADE_DANCE")
+        footwork = self._id("card", "FOOTWORK")
+
+        # 1. TREASURE (Boss/Chest Relic choice): counterfactuals compare each offered relic vs Skip
+        fb_tr = _pack_obs_frame(
+            vocab_hash=vh, catalog_hash=ch, episode_id=95, step_id=1,
+            kind=int(S.Kind.TREASURE), in_combat=False, floor=17,
+            seats=[(0, silent, 3)],
+            cards=[
+                (int(S.Zone.DECK), -1, 5, strike, 0),
+                (int(S.Zone.DECK), -1, 5, defend, 0),
+            ],
+            relics=[
+                (0, int(S.ItemZone.OWNED), 1, -1),
+                (0, int(S.ItemZone.OFFER), 2, -1),
+                (0, int(S.ItemZone.OFFER), 3, -1),
+            ],
+            map_nodes=3,
+            actions=[
+                (int(S.Verb.CHOOSE_OPTION), 0, -1),
+                (int(S.Verb.CHOOSE_OPTION), 1, -1),
+                (int(S.Verb.SKIP), -1, -1),
+            ],
+            include_forecast=True, include_calc=True, include_struct_ref=True,
+            include_public_v2=True, include_calc5=True, include_calc6=True,
+        )
+        fr_tr = parse_frame(fb_tr, verify_hashes=False)
+        t_tr = [le._tbl(fr_tr, i).copy() for i in range(int(S.N_TABLES))]
+        opts = np.zeros((2, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
+        opts[:, int(S.OptionCol.VAR_OFF)] = -1
+        opts[:, int(S.OptionCol.REF_OFF)] = -1
+        for k_i in range(2):
+            opts[k_i, int(S.OptionCol.KIND)] = int(S.OptionKind.TREASURE_RELIC)
+            opts[k_i, int(S.OptionCol.POS)] = k_i
+            opts[k_i, int(S.OptionCol.REF_TABLE)] = int(S.Table.RELICS)
+            opts[k_i, int(S.OptionCol.REF_ROW)] = 1 + k_i
+            t_tr[int(S.Table.ACTIONS)][k_i, int(S.ActionCol.SRC_TABLE)] = int(S.Table.OPTIONS)
+            t_tr[int(S.Table.ACTIONS)][k_i, int(S.ActionCol.SRC_ROW)] = k_i
+        t_tr[int(S.Table.OPTIONS)] = opts
+        fb_tr2 = bytes(le.repack_frame(fr_tr, tables=t_tr).payload)
+        rt = self.eng.infer(req_id=70, game="treasure_test", frame_bytes=fb_tr2)
+        self.assertTrue(rt["ok"])
+        role_keys = {r["role"] for r in rt["policy_dist"]["role_mass"]}
+        self.assertIn("treasure_relic", role_keys)
+        ext = self.eng.explain(req_id=71, game="treasure_test")
+        self.assertTrue(ext["ok"])
+        cf_kinds = [c["kind"] for c in ext["counterfactuals"]]
+        self.assertEqual(cf_kinds.count("treasure_relic"), 2)
+        self.assertIn("skip", cf_kinds)
+
+        # 2. BUNDLE (Card Bundle choice): counterfactuals add each bundle's cards to multiset DECK vs Skip
+        fb_bu = _pack_obs_frame(
+            vocab_hash=vh, catalog_hash=ch, episode_id=96, step_id=1,
+            kind=int(S.Kind.BUNDLE), in_combat=False, floor=10,
+            seats=[(0, silent, 3)],
+            cards=[
+                (int(S.Zone.DECK), -1, 5, strike, 0),
+                (int(S.Zone.OFFER), 0, 1, blade, 0),
+                (int(S.Zone.OFFER), 1, 1, footwork, 0),
+                (int(S.Zone.OFFER), 0, 1, defend, 0),
+            ],
+            map_nodes=3,
+            actions=[
+                (int(S.Verb.CHOOSE_OPTION), 0, -1),
+                (int(S.Verb.CHOOSE_OPTION), 1, -1),
+                (int(S.Verb.SKIP), -1, -1),
+            ],
+            include_forecast=True, include_calc=True, include_struct_ref=True,
+            include_public_v2=True, include_calc5=True, include_calc6=True,
+        )
+        fr_bu = parse_frame(fb_bu, verify_hashes=False)
+        t_bu = [le._tbl(fr_bu, i).copy() for i in range(int(S.N_TABLES))]
+        t_bu[int(S.Table.CARDS)][1, int(S.CardCol.AUX)] = 0
+        t_bu[int(S.Table.CARDS)][2, int(S.CardCol.AUX)] = 0
+        t_bu[int(S.Table.CARDS)][3, int(S.CardCol.AUX)] = 1
+        opts_b = np.zeros((2, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
+        opts_b[:, int(S.OptionCol.VAR_OFF)] = -1
+        opts_b[:, int(S.OptionCol.REF_OFF)] = -1
+        for k_i in range(2):
+            opts_b[k_i, int(S.OptionCol.KIND)] = int(S.OptionKind.BUNDLE)
+            opts_b[k_i, int(S.OptionCol.POS)] = k_i
+            opts_b[k_i, int(S.OptionCol.GROUP)] = k_i
+            t_bu[int(S.Table.ACTIONS)][k_i, int(S.ActionCol.SRC_TABLE)] = int(S.Table.OPTIONS)
+            t_bu[int(S.Table.ACTIONS)][k_i, int(S.ActionCol.SRC_ROW)] = k_i
+        t_bu[int(S.Table.OPTIONS)] = opts_b
+        fb_bu2 = bytes(le.repack_frame(fr_bu, tables=t_bu).payload)
+        rb = self.eng.infer(req_id=72, game="bundle_test", frame_bytes=fb_bu2)
+        self.assertTrue(rb["ok"])
+        exb = self.eng.explain(req_id=73, game="bundle_test")
+        self.assertTrue(exb["ok"])
+        self.assertEqual([c["kind"] for c in exb["counterfactuals"]].count("bundle_take"), 2)
+
+        # 3. UXGuard deterministic override (prob=1.0 on lower raw logit) MUST keep margin_logit >= 0!
+        acts_ux = [
+            {"row": 2, "prob": 1.0, "logit": -2.5, "banned": False},
+            {"row": 0, "prob": 0.0, "logit": 3.5, "banned": False},
+            {"row": 1, "prob": 0.0, "logit": 1.0, "banned": False},
+        ]
+        pd_ux = le.analyze_policy_dist(fr_tr, acts_ux, entropy=0.0, entropy_norm=0.0, vocab=self.vocab, catalog=self.catalog)
+        self.assertEqual(pd_ux["top1_row"], 2)
+        self.assertGreaterEqual(pd_ux["margin_logit"], 50.0)
+        self.assertEqual(pd_ux["conviction"], "locked")
+
 
 if __name__ == "__main__":
     unittest.main()

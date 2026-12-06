@@ -384,6 +384,8 @@ _ROLE_ZH = {
     "confirm": "确认提交",
     "event_opt": "事件选项",
     "reward_take": "领取奖励",
+    "treasure_relic": "拿取遗物",
+    "bundle_take": "拿取卡包",
     "proceed": "继续前进",
     "other": "其他动作",
 }
@@ -420,6 +422,8 @@ _ROLE_EN = {
     "confirm": "Confirm",
     "event_opt": "Event Opt",
     "reward_take": "Take Reward",
+    "treasure_relic": "Take Relic",
+    "bundle_take": "Take Bundle",
     "proceed": "Proceed",
     "other": "Other",
 }
@@ -526,6 +530,10 @@ def _classify_action_role(
                 return "event_opt"
             if okind == int(S.OptionKind.REWARD_ITEM):
                 return "reward_take"
+            if okind == int(S.OptionKind.TREASURE_RELIC):
+                return "treasure_relic"
+            if okind == int(S.OptionKind.BUNDLE):
+                return "bundle_take"
         return "other"
     return "other"
 
@@ -681,7 +689,11 @@ def analyze_policy_dist(
     top2_copies = int(b2["copies"]) if b2 is not None else 0
     top3_mass = sum(float(b["prob"]) for b in branches_order[:3])
     # Exact semantic branch log-odds margin: logsumexp(b1) - logsumexp(b2) == ln(P(b1)/P(b2)) >= 0
-    margin_logit = float(b1["lse_logit"]) - float(b2["lse_logit"]) if b2 is not None else 99.0
+    # Guard against deterministic UXGuard overrides (e.g. poison_lethal) where prob=1.0 overrides raw logits.
+    if b2 is None or top2_prob <= 0.0:
+        margin_logit = 99.0
+    else:
+        margin_logit = max(0.0, float(b1["lse_logit"]) - float(b2["lse_logit"]))
     prob_ratio = (top1_prob / max(top2_prob, 1e-6)) if b2 is not None else 999.0
 
     # Effective strategic branches = exp(H_merged) over deduplicated semantic branches
@@ -2112,6 +2124,8 @@ def _finalize_post_macro_screen(
     g[int(S.G.REST_FLAGS)] = 0
     g[int(S.G.SHOP_FLAGS)] = 0
     g[int(S.G.EVENT_FLAGS)] = 0
+    g[int(S.G.TREASURE_PHASE)] = 0
+    g[int(S.G.BUNDLE_FLAGS)] = 0
     t_list[int(S.Table.OPTIONS)] = np.zeros((0, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
     t_list[int(S.Table.REFS)] = np.zeros((0, int(S.N_COLS[int(S.Table.REFS)])), dtype=np.int32)
     if reach_rows:
@@ -2129,18 +2143,16 @@ def _finalize_post_macro_screen(
         t_list[int(S.Table.ACTIONS)] = _make_proceed_action_row(acting)
 
 
-def evaluate_macro_counterfactuals(
-    model: Any,
+def _build_macro_counterfactual_frames(
     frame: Frame,
     actions_sorted: list[dict[str, Any]],
     vocab: Any,
     catalog: Any,
-    bf16_enabled: bool,
-    batch_to_fn: Callable[[dict[str, Any], torch.device], dict[str, Any]],
     removal_rule: Any = None,
-) -> list[dict[str, Any]]:
-    """Evaluate real post-choice counterfactual frames in ONE batched forward pass.
+) -> tuple[list[Frame], list[dict[str, Any]], int, int]:
+    """Build real post-choice counterfactual frames (without running the network yet).
 
+    Returns ``(cf_frames, cf_meta, base_idx, top_row)``.
     Deliberately excludes Kind.MAP because jumping past a room skips that room's combat cost,
     gold spend, rest heal, or relic reward — MAP decisions are explained instead via exact
     ROUTE_TABLE branches + hp_budget/gold_budget/deck_core causal probes.
@@ -2151,14 +2163,16 @@ def evaluate_macro_counterfactuals(
         int(S.Kind.CARD_REWARD),
         int(S.Kind.REST),
         int(S.Kind.SHOP),
+        int(S.Kind.TREASURE),
+        int(S.Kind.BUNDLE),
         int(S.Kind.CARD_SELECT),
     ):
-        return []
+        return [], [], 0, -1
     if kind == int(S.Kind.CARD_SELECT) and kind_sub not in (
         int(S.CardSelectSub.DECK_UPGRADE),
         int(S.CardSelectSub.DECK_REMOVAL),
     ):
-        return []
+        return [], [], 0, -1
 
     prob_by_row = {int(a["row"]): float(a["prob"]) for a in actions_sorted if not a.get("banned")}
     top_row = int(actions_sorted[0]["row"]) if actions_sorted else -1
@@ -2604,23 +2618,177 @@ def evaluate_macro_counterfactuals(
                         "is_baseline": False,
                     })
 
-    if len(cf_frames) < 2:
-        return []
+    elif kind == int(S.Kind.TREASURE):
+        # Boss Relic / Treasure Relic selection: compare each offered relic against Skip baseline
+        opts = _tbl(frame, int(S.Table.OPTIONS))
+        relics = _tbl(frame, int(S.Table.RELICS))
+        owned_r_idx = [i for i in range(len(relics)) if int(relics[i, int(S.RelicCol.ZONE)]) == int(S.ItemZone.OWNED)]
 
-    out, _, _ = _batch_forward_eval(model, cf_frames, bf16_enabled, batch_to_fn, capture_last_attn_row0=False)
+        def _make_treasure_post(take_relic_row: int | None) -> Frame:
+            g = np.array(frame.gvals, dtype=np.int32, copy=True)
+            t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
+            r_keep = list(owned_r_idx)
+            if take_relic_row is not None and 0 <= take_relic_row < len(relics) and take_relic_row not in r_keep:
+                r_keep.append(take_relic_row)
+            rmap = {old: new for new, old in enumerate(r_keep)}
+            new_r = relics[r_keep].copy() if r_keep else np.zeros((0, relics.shape[1]), dtype=np.int32)
+            if take_relic_row is not None and len(new_r) > len(owned_r_idx):
+                new_r[-1, int(S.RelicCol.ZONE)] = int(S.ItemZone.OWNED)
+                new_r[-1, int(S.RelicCol.POS)] = len(owned_r_idx)
+                new_r[-1, int(S.RelicCol.COUNTER)] = -1
+            t_list[int(S.Table.RELICS)] = new_r
+            _finalize_post_macro_screen(frame, g, t_list, acting)
+            return repack_frame(frame, gvals=g, tables=t_list, relic_row_map=rmap)
+
+        skip_row = -1
+        for ai in range(len(acts)):
+            if int(acts[ai, int(S.ActionCol.VERB)]) in (int(S.Verb.SKIP), int(S.Verb.CANCEL), int(S.Verb.PROCEED)):
+                skip_row = ai
+                break
+
+        relic_acts: list[tuple[int, int]] = []
+        for ai in range(len(acts)):
+            if int(acts[ai, int(S.ActionCol.VERB)]) != int(S.Verb.CHOOSE_OPTION):
+                continue
+            srow = int(acts[ai, int(S.ActionCol.SRC_ROW)])
+            if 0 <= srow < len(opts) and int(opts[srow, int(S.OptionCol.REF_TABLE)]) == int(S.Table.RELICS):
+                rrow = int(opts[srow, int(S.OptionCol.REF_ROW)])
+                if 0 <= rrow < len(relics):
+                    relic_acts.append((ai, rrow))
+
+        if relic_acts:
+            cf_frames.append(_make_treasure_post(None))
+            cf_meta.append({
+                "row": skip_row,
+                "kind": "skip",
+                "name": "Skip",
+                "policy_prob": round(prob_by_row.get(skip_row, 0.0), 4),
+                "is_baseline": True,
+            })
+            for ai, rrow in relic_acts[:6]:
+                rid = int(relics[rrow, int(S.RelicCol.RELIC_ID)])
+                rname = _pretty_id(_vocab_name(vocab, "relic", rid)) or f"Relic#{rrow}"
+                cf_frames.append(_make_treasure_post(rrow))
+                cf_meta.append({
+                    "row": ai,
+                    "kind": "treasure_relic",
+                    "name": rname,
+                    "policy_prob": round(prob_by_row.get(ai, 0.0), 4),
+                    "is_baseline": False,
+                })
+
+    elif kind == int(S.Kind.BUNDLE):
+        # Card Bundle selection: add all cards in each offered bundle to multiset DECK vs Skip
+        opts = _tbl(frame, int(S.Table.OPTIONS))
+        cards = _tbl(frame, int(S.Table.CARDS))
+        refs = _tbl(frame, int(S.Table.REFS))
+        keep_c_idx = [i for i in range(len(cards)) if int(cards[i, int(S.CardCol.ZONE)]) != int(S.Zone.OFFER)]
+        base_cmap = {old: new for new, old in enumerate(keep_c_idx)}
+        base_cards = cards[keep_c_idx].copy() if keep_c_idx else np.zeros((0, cards.shape[1]), dtype=np.int32)
+
+        def _bundle_card_rows(opt_row: int) -> list[int]:
+            rows_found: list[int] = []
+            if len(refs) > 0:
+                for ri in range(len(refs)):
+                    if (
+                        int(refs[ri, int(S.RefCol.OWNER_TABLE)]) == int(S.Table.OPTIONS)
+                        and int(refs[ri, int(S.RefCol.OWNER_ROW)]) == opt_row
+                        and int(refs[ri, int(S.RefCol.ENT_TABLE)]) == int(S.Table.CARDS)
+                    ):
+                        er = int(refs[ri, int(S.RefCol.ENT_ROW)])
+                        if 0 <= er < len(cards):
+                            rows_found.append(er)
+            if not rows_found and 0 <= opt_row < len(opts):
+                grp = int(opts[opt_row, int(S.OptionCol.GROUP)])
+                for ci in range(len(cards)):
+                    if int(cards[ci, int(S.CardCol.ZONE)]) == int(S.Zone.OFFER) and int(cards[ci, int(S.CardCol.AUX)]) == grp:
+                        rows_found.append(ci)
+            return rows_found
+
+        def _make_bundle_post(add_rows: list[int]) -> Frame:
+            g = np.array(frame.gvals, dtype=np.int32, copy=True)
+            t_list = [_tbl(frame, tid).copy() for tid in range(int(S.N_TABLES))]
+            c_arr = base_cards.copy()
+            cur_cmap = dict(base_cmap)
+            for cr in add_rows:
+                if 0 <= cr < len(cards):
+                    c_arr, cur_cmap = _deck_add_card_multiset(c_arr, cards[cr], cr, cur_cmap)
+            if add_rows and len(t_list[int(S.Table.SEATS)]) > acting:
+                t_list[int(S.Table.SEATS)][acting, int(S.SeatCol.DECK_COUNT)] += len(add_rows)
+            t_list[int(S.Table.CARDS)] = c_arr
+            _finalize_post_macro_screen(frame, g, t_list, acting)
+            return repack_frame(frame, gvals=g, tables=t_list, card_row_map=cur_cmap)
+
+        skip_row = -1
+        for ai in range(len(acts)):
+            if int(acts[ai, int(S.ActionCol.VERB)]) in (int(S.Verb.SKIP), int(S.Verb.CANCEL), int(S.Verb.PROCEED)):
+                skip_row = ai
+                break
+
+        bundle_acts: list[tuple[int, int, list[int]]] = []
+        for ai in range(len(acts)):
+            if int(acts[ai, int(S.ActionCol.VERB)]) != int(S.Verb.CHOOSE_OPTION):
+                continue
+            srow = int(acts[ai, int(S.ActionCol.SRC_ROW)])
+            if 0 <= srow < len(opts):
+                b_cards = _bundle_card_rows(srow)
+                if b_cards:
+                    bundle_acts.append((ai, srow, b_cards))
+
+        if bundle_acts:
+            cf_frames.append(_make_bundle_post([]))
+            cf_meta.append({
+                "row": skip_row,
+                "kind": "skip",
+                "name": "Skip",
+                "policy_prob": round(prob_by_row.get(skip_row, 0.0), 4),
+                "is_baseline": True,
+            })
+            for idx_b, (ai, _, b_cards) in enumerate(bundle_acts[:5], start=1):
+                c_names = [
+                    _pretty_id(_vocab_name(vocab, "card", int(cards[cr, int(S.CardCol.CARD_ID)])))
+                    for cr in b_cards[:3]
+                ]
+                bname = ", ".join(c_names) + ("..." if len(b_cards) > 3 else "")
+                cf_frames.append(_make_bundle_post(b_cards))
+                cf_meta.append({
+                    "row": ai,
+                    "kind": "bundle_take",
+                    "name": bname or f"Bundle#{idx_b}",
+                    "policy_prob": round(prob_by_row.get(ai, 0.0), 4),
+                    "is_baseline": False,
+                })
+
+    if len(cf_frames) < 2:
+        return [], [], 0, top_row
+    return cf_frames, cf_meta, base_idx, top_row
+
+
+def _score_macro_counterfactuals(
+    model: Any,
+    out: Mapping[str, Any],
+    cf_offset: int,
+    cf_meta: list[dict[str, Any]],
+    base_idx: int,
+    top_row: int,
+) -> list[dict[str, Any]]:
+    """Convert batched forward outputs at slice ``[cf_offset : cf_offset + len(cf_meta)]`` into CF entries."""
+    if len(cf_meta) < 2:
+        return []
+    b_abs = cf_offset + base_idx
+    base_pwin = float(out["pwin"][b_abs])
+    base_val = float(out["value"][b_abs])
+    base_vd = _eval_val_dist_row(model, out, b_abs)
+    base_q10 = float(base_vd["q10"])
+    base_floors = float(out["floors"][b_abs])
 
     results: list[dict[str, Any]] = []
-    base_pwin = float(out["pwin"][base_idx])
-    base_val = float(out["value"][base_idx])
-    base_vd = _eval_val_dist_row(model, out, base_idx)
-    base_q10 = float(base_vd["q10"])
-    base_floors = float(out["floors"][base_idx])
-
     for i, meta in enumerate(cf_meta):
-        pw = _finite(float(out["pwin"][i]), 0.5)
-        val = _finite(float(out["value"][i]), 0.0)
-        fl = _finite(float(out["floors"][i]), 0.0)
-        vd = _eval_val_dist_row(model, out, i)
+        idx = cf_offset + i
+        pw = _finite(float(out["pwin"][idx]), 0.5)
+        val = _finite(float(out["value"][idx]), 0.0)
+        fl = _finite(float(out["floors"][idx]), 0.0)
+        vd = _eval_val_dist_row(model, out, idx)
         q10 = float(vd["q10"])
         pcol = float(vd["p_collapse"])
         dpw = pw - base_pwin
@@ -2643,7 +2811,6 @@ def evaluate_macro_counterfactuals(
             entry["pwin_per_100g"] = round((dpw * 100.0) / (gcost / 100.0), 2)
         results.append(entry)
 
-    # Also compute delta vs policy top_row if present in counterfactual list
     top_cf = next((r for r in results if r["row"] == top_row), None)
     if top_cf is not None:
         for r in results:
@@ -2651,9 +2818,28 @@ def evaluate_macro_counterfactuals(
             r["delta_value_vs_top"] = round(r["cf_value"] - top_cf["cf_value"], 4)
             r["delta_q10_vs_top"] = round(r["cf_q10"] - top_cf["cf_q10"], 4)
 
-    # Sort by counterfactual value descending (keeping baseline visible)
     results.sort(key=lambda r: (-r["cf_value"], -r["policy_prob"]))
     return results
+
+
+def evaluate_macro_counterfactuals(
+    model: Any,
+    frame: Frame,
+    actions_sorted: list[dict[str, Any]],
+    vocab: Any,
+    catalog: Any,
+    bf16_enabled: bool,
+    batch_to_fn: Callable[[dict[str, Any], torch.device], dict[str, Any]],
+    removal_rule: Any = None,
+) -> list[dict[str, Any]]:
+    """Evaluate real post-choice counterfactual frames in ONE batched forward pass."""
+    cf_frames, cf_meta, base_idx, top_row = _build_macro_counterfactual_frames(
+        frame, actions_sorted, vocab, catalog, removal_rule=removal_rule
+    )
+    if len(cf_frames) < 2:
+        return []
+    out, _, _ = _batch_forward_eval(model, cf_frames, bf16_enabled, batch_to_fn, capture_last_attn_row0=False)
+    return _score_macro_counterfactuals(model, out, 0, cf_meta, base_idx, top_row)
 
 
 # ---------------------------------------------------------------------------
@@ -2786,7 +2972,9 @@ def _extract_attention_entities(
             elif okind == int(S.OptionKind.REST_OPTION):
                 name = _pretty_id(_vocab_name(vocab, "rest_option", key_id)) or f"Rest#{row_idx}"
             elif okind == int(S.OptionKind.EVENT_OPTION):
-                name = _pretty_id(_vocab_name(vocab, "event_option", key_id)) or f"Event#{row_idx}"
+                name = _pretty_id(_vocab_name(vocab, "event_option_key", key_id)) or f"Event#{row_idx}"
+            elif okind == int(S.OptionKind.BUNDLE):
+                name = f"Bundle#{row_idx + 1}"
             else:
                 name = _pretty_id(_vocab_name(vocab, "shop_section", key_id)) or f"Option#{row_idx}"
 
@@ -2868,19 +3056,18 @@ def _extract_attention_entities(
     return global_items[:6], action_items[:4]
 
 
-def evaluate_causal_attribution(
-    model: Any,
+def _build_causal_occlusion_frames(
     frame: Frame,
     top_row: int,
     alt_row: int,
-    vocab: Any,
     catalog: Any,
-    bf16_enabled: bool,
-    batch_to_fn: Callable[[dict[str, Any], torch.device], dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run batched semantic-group causal occlusion + last-layer attention extraction."""
+) -> tuple[list[Frame], list[tuple[str, str, str, str]], list[int], list[int]]:
+    """Build semantic-group causal occlusion/probe frames (excluding the baseline frame[0]).
+
+    Returns ``(occ_frames_only, occ_specs, top_rows, alt_rows)``.
+    """
     if top_row < 0 or alt_row < 0 or top_row == alt_row or frame.n_actions < 2:
-        return [], [], []
+        return [], [], [], []
 
     acts = _tbl(frame, int(S.Table.ACTIONS))
     cards = _tbl(frame, int(S.Table.CARDS))
@@ -2892,9 +3079,6 @@ def evaluate_causal_attribution(
     seats = _tbl(frame, int(S.Table.SEATS))
     acting = max(0, int(frame.gvals[int(S.G.ACTING_SEAT)]))
 
-    # Resolve all semantically equivalent rows belonging to top_row's branch and alt_row's branch
-    # so multi-copy cards (e.g. 2 identical Defends) use exact branch log-odds (logsumexp) and
-    # never drop sibling copies during other_hand ablation.
     top_ek = _action_equiv_key(frame, top_row)
     alt_ek = _action_equiv_key(frame, alt_row)
     top_rows = [r for r in range(len(acts)) if _action_equiv_key(frame, r) == top_ek] or [top_row]
@@ -2921,7 +3105,7 @@ def evaluate_causal_attribution(
                 if rt == int(S.Table.CARDS) and rr >= 0:
                     protected_card_rows.add(rr)
 
-    occ_frames: list[Frame] = [frame]
+    occ_frames: list[Frame] = []
     occ_specs: list[tuple[str, str, str, str]] = []  # (gid, l_zh, l_en, probe_mode)
 
     def _remap_actions_for_cards(t_list: list[np.ndarray], cmap: dict[int, int]) -> bool:
@@ -3193,10 +3377,22 @@ def evaluate_causal_attribution(
             occ_frames.append(repack_frame(frame, tables=t_list, card_row_map=cmap))
             occ_specs.append((gid, l_zh, l_en, "occlude"))
 
-    out, attn_np, enc = _batch_forward_eval(
-        model, occ_frames, bf16_enabled, batch_to_fn, capture_last_attn_row0=True
-    )
+    return occ_frames, occ_specs, top_rows, alt_rows
 
+
+def _score_causal_attribution(
+    frame: Frame,
+    out: Mapping[str, Any],
+    attn_np: np.ndarray | None,
+    enc: Any,
+    occ_specs: list[tuple[str, str, str, str]],
+    top_row: int,
+    alt_row: int,
+    top_rows: list[int],
+    alt_rows: list[int],
+    vocab: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract causal drivers & attention from batched outputs where row 0 is baseline and rows 1..len(occ_specs) are probes."""
     def _branch_score(logits_arr: np.ndarray, rows: list[int]) -> float | None:
         vals = [float(logits_arr[r]) for r in rows if 0 <= r < len(logits_arr) and math.isfinite(float(logits_arr[r]))]
         return _branch_logsumexp(vals) if vals else None
@@ -3205,7 +3401,8 @@ def evaluate_causal_attribution(
     bt = _branch_score(base_logits, top_rows)
     ba = _branch_score(base_logits, alt_rows)
     if bt is None or ba is None:
-        return [], [], []
+        attn_top, action_attn = _extract_attention_entities(frame, enc.sample(0), attn_np, top_row, alt_row, vocab)
+        return [], attn_top, action_attn
     base_margin = bt - ba
     base_pwin = float(out["pwin"][0])
     base_val = float(out["value"][0])
@@ -3238,6 +3435,26 @@ def evaluate_causal_attribution(
     drivers.sort(key=lambda d: (not d["flipped"], -abs(d["delta_margin"])))
     attn_top, action_attn = _extract_attention_entities(frame, enc.sample(0), attn_np, top_row, alt_row, vocab)
     return drivers, attn_top, action_attn
+
+
+def evaluate_causal_attribution(
+    model: Any,
+    frame: Frame,
+    top_row: int,
+    alt_row: int,
+    vocab: Any,
+    catalog: Any,
+    bf16_enabled: bool,
+    batch_to_fn: Callable[[dict[str, Any], torch.device], dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Run batched semantic-group causal occlusion + last-layer attention extraction."""
+    occ_frames, occ_specs, top_rows, alt_rows = _build_causal_occlusion_frames(frame, top_row, alt_row, catalog)
+    if not top_rows or not alt_rows:
+        return [], [], []
+    out, attn_np, enc = _batch_forward_eval(
+        model, [frame] + occ_frames, bf16_enabled, batch_to_fn, capture_last_attn_row0=True
+    )
+    return _score_causal_attribution(frame, out, attn_np, enc, occ_specs, top_row, alt_row, top_rows, alt_rows, vocab)
 
 
 # ---------------------------------------------------------------------------
@@ -3519,26 +3736,75 @@ def explain_frame(
         policy_dist.get("alt_branch_row", policy_dist.get("top2_row", -1))
     )
 
-    counterfactuals: list[dict[str, Any]] = []
+    # Build macro counterfactual frames + causal probe frames and evaluate EVERYTHING in ONE
+    # combined batched GPU/MPS forward pass (~2x faster than separate CF & causal batches!).
+    cf_frames: list[Frame] = []
+    cf_meta: list[dict[str, Any]] = []
+    cf_base_idx = 0
+    cf_top_row = top_row
     try:
-        counterfactuals = evaluate_macro_counterfactuals(
-            model, frame, actions_sorted, vocab, catalog, bf16_enabled, batch_to_fn,
-            removal_rule=removal_rule,
+        cf_frames, cf_meta, cf_base_idx, cf_top_row = _build_macro_counterfactual_frames(
+            frame, actions_sorted, vocab, catalog, removal_rule=removal_rule
         )
     except Exception as e:
-        log.warning("macro counterfactual evaluation failed (%s: %s)", type(e).__name__, e)
-        counterfactuals = []
+        log.warning("macro counterfactual frame build failed (%s: %s)", type(e).__name__, e)
+        cf_frames, cf_meta = [], []
 
+    occ_frames: list[Frame] = []
+    occ_specs: list[tuple[str, str, str, str]] = []
+    top_rows: list[int] = []
+    alt_rows: list[int] = []
+    try:
+        occ_frames, occ_specs, top_rows, alt_rows = _build_causal_occlusion_frames(
+            frame, top_row, alt_row, catalog
+        )
+    except Exception as e:
+        log.warning("causal occlusion frame build failed (%s: %s)", type(e).__name__, e)
+        occ_frames, occ_specs, top_rows, alt_rows = [], [], [], []
+
+    counterfactuals: list[dict[str, Any]] = []
     causal_drivers: list[dict[str, Any]] = []
     attention_top: list[dict[str, Any]] = []
     action_attention: list[dict[str, Any]] = []
-    try:
-        causal_drivers, attention_top, action_attention = evaluate_causal_attribution(
-            model, frame, top_row, alt_row, vocab, catalog, bf16_enabled, batch_to_fn
-        )
-    except Exception as e:
-        log.warning("causal attribution failed (%s: %s)", type(e).__name__, e)
-        causal_drivers, attention_top, action_attention = [], [], []
+
+    has_causal = bool(top_rows and alt_rows)
+    has_cf = len(cf_frames) >= 2
+    if has_causal or has_cf:
+        try:
+            combined_frames = [frame] + occ_frames + cf_frames
+            out, attn_np, enc = _batch_forward_eval(
+                model, combined_frames, bf16_enabled, batch_to_fn, capture_last_attn_row0=True
+            )
+            if has_causal:
+                causal_drivers, attention_top, action_attention = _score_causal_attribution(
+                    frame, out, attn_np, enc, occ_specs, top_row, alt_row, top_rows, alt_rows, vocab
+                )
+            else:
+                attention_top, action_attention = _extract_attention_entities(
+                    frame, enc.sample(0), attn_np, top_row, alt_row, vocab
+                )
+            if has_cf:
+                cf_offset = 1 + len(occ_frames)
+                counterfactuals = _score_macro_counterfactuals(
+                    model, out, cf_offset, cf_meta, cf_base_idx, cf_top_row
+                )
+        except Exception as e:
+            log.warning("combined explain forward failed (%s: %s); falling back independently", type(e).__name__, e)
+            if has_cf:
+                try:
+                    counterfactuals = evaluate_macro_counterfactuals(
+                        model, frame, actions_sorted, vocab, catalog, bf16_enabled, batch_to_fn,
+                        removal_rule=removal_rule,
+                    )
+                except Exception as e2:
+                    log.warning("fallback macro counterfactual failed (%s: %s)", type(e2).__name__, e2)
+            if has_causal:
+                try:
+                    causal_drivers, attention_top, action_attention = evaluate_causal_attribution(
+                        model, frame, top_row, alt_row, vocab, catalog, bf16_enabled, batch_to_fn
+                    )
+                except Exception as e3:
+                    log.warning("fallback causal attribution failed (%s: %s)", type(e3).__name__, e3)
 
     synthesis = synthesize_expert_brief(
         val_dist=val_dist,
