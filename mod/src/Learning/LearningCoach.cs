@@ -19,6 +19,24 @@ using SpireHost.Driver;
 
 namespace SpireAdvisor.Learning;
 
+public readonly struct CompareBranchOption
+{
+    public readonly int Row;
+    public readonly string ShortLabel;
+    public readonly double Prob;
+    public readonly int Copies;
+    public readonly bool IsSelected;
+
+    public CompareBranchOption(int row, string shortLabel, double prob, int copies, bool isSelected)
+    {
+        Row = row;
+        ShortLabel = shortLabel;
+        Prob = prob;
+        Copies = copies;
+        IsSelected = isSelected;
+    }
+}
+
 public readonly struct LearningExplanation
 {
     public readonly string CompactHeadline;
@@ -27,6 +45,8 @@ public readonly struct LearningExplanation
     public readonly string Prompt;
     public readonly bool HasDeepExplain;
     public readonly double ExplainMs;
+    public readonly int ActiveAltRow;
+    public readonly IReadOnlyList<CompareBranchOption> CompareBranches;
 
     public LearningExplanation(
         string compactHeadline,
@@ -34,7 +54,9 @@ public readonly struct LearningExplanation
         string build,
         string prompt,
         bool hasDeepExplain,
-        double explainMs)
+        double explainMs,
+        int activeAltRow,
+        IReadOnlyList<CompareBranchOption> compareBranches)
     {
         CompactHeadline = compactHeadline;
         Intent = intent;
@@ -42,6 +64,8 @@ public readonly struct LearningExplanation
         Prompt = prompt;
         HasDeepExplain = hasDeepExplain;
         ExplainMs = explainMs;
+        ActiveAltRow = activeAltRow;
+        CompareBranches = compareBranches;
     }
 }
 
@@ -278,9 +302,78 @@ public static class LearningCoach
         // ---- 3. Build, Deck Curve, Brick Odds & Archetype Diagnostics (Tab 3) ----
         string build = BuildDiagnostics(d.Episode?.Run, d, facts, top, second, labels, zh);
 
-        // ---- 4. Ultra-Grounded LLM Prompt (Zero Hallucination) ----
+        // ---- 4. Interactive Alternative Branch Picker ("Why Not My Line?") ----
+        int activeAltRow = hasDeep ? ReadInt(explainReply!["alt_row"], -1) : -1;
+        if (activeAltRow < 0) activeAltRow = policy.AlternativeRow >= 0 ? policy.AlternativeRow : secondRow;
+        var compareBranches = new List<CompareBranchOption>();
+        if (pdist?["distinct_branches"] is JsonArray dbs && dbs.Count > 1)
+        {
+            foreach (JsonNode? dn in dbs.Skip(1).Take(4))
+            {
+                if (dn is not JsonObject dbo) continue;
+                int brow = ReadInt(dbo["row"], -1);
+                if (brow < 0 || brow == topRow) continue;
+                double bp = ReadDouble(dbo["prob"]);
+                int bc = Math.Max(1, ReadInt(dbo["copies"], 1));
+                string rawLbl = LabelFor(brow, labels, $"#{brow}");
+                string shortLbl = ShortenBranchLabel(rawLbl, 14);
+                compareBranches.Add(new CompareBranchOption(brow, shortLbl, bp, bc, brow == activeAltRow));
+            }
+        }
+        else if (secondRow >= 0 && secondRow != topRow)
+        {
+            compareBranches.Add(new CompareBranchOption(
+                secondRow,
+                ShortenBranchLabel(LabelFor(secondRow, labels, $"#{secondRow}"), 14),
+                secondProb,
+                secondCopies,
+                secondRow == activeAltRow));
+        }
+
+        // ---- 5. Ultra-Grounded LLM Prompt (Zero Hallucination) ----
         string prompt = BuildPrompt(d, labels, reply, explainReply, policy, facts, build);
-        return new LearningExplanation(compact.ToString(), intent.ToString().TrimEnd(), build.TrimEnd(), prompt, hasDeep, explainMs);
+        return new LearningExplanation(compact.ToString(), intent.ToString().TrimEnd(), build.TrimEnd(), prompt, hasDeep, explainMs, activeAltRow, compareBranches);
+    }
+
+    private static string ShortenBranchLabel(string raw, int maxLen)
+    {
+        string s = raw.Trim();
+        foreach (string prefix in new[] { "打出 ", "Play ", "选牌 ", "Take ", "购买 ", "Buy ", "选择 ", "Pick ", "拿取 ", "前往 ", "路线 ", "Go " })
+        {
+            if (s.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                s = s.Substring(prefix.Length).Trim();
+                break;
+            }
+        }
+        return s.Length > maxLen ? s.Substring(0, maxLen - 1) + "…" : s;
+    }
+
+    public static string BuildRunReviewMarkdown(RunReviewStats stats, IReadOnlyList<StepReviewEntry> keyDivergences, string runTag, bool zh)
+    {
+        StringBuilder sb = new StringBuilder();
+        sb.AppendLine(zh ? $"# SpireAdvisor 高阶复盘报告 ({runTag})" : $"# SpireAdvisor Grandmaster Run Review ({runTag})");
+        sb.AppendLine();
+        sb.AppendLine(stats.Format(zh));
+        sb.AppendLine();
+        if (keyDivergences.Count == 0)
+        {
+            sb.AppendLine(zh ? "本局暂无重大分歧，发挥非常稳健。" : "No key divergences recorded in this run.");
+            return sb.ToString();
+        }
+        var worst = keyDivergences.OrderBy(d => d.Stochastic ? 0.0 : d.DeltaPwin).ThenBy(d => d.HumanDeltaLogit).First();
+        sb.AppendLine(zh ? "## 本局最大失误 / 分歧" : "## Biggest Divergence");
+        sb.AppendLine(worst.DetailText);
+        sb.AppendLine();
+        sb.AppendLine(zh ? $"## 全部关键分歧（共 {keyDivergences.Count} 处）" : $"## All Key Divergences ({keyDivergences.Count})");
+        for (int i = 0; i < keyDivergences.Count; i++)
+        {
+            StepReviewEntry e = keyDivergences[i];
+            sb.AppendLine($"### {i + 1}. {e.SummaryLine}");
+            sb.AppendLine(e.DetailText);
+            sb.AppendLine();
+        }
+        return sb.ToString().TrimEnd() + "\n";
     }
 
     public static StepReviewEntry? CreateStepReview(
@@ -757,6 +850,20 @@ public static class LearningCoach
             }
         }
 
+        if (facts?["event_lethal_rows"] is JsonArray lethalEv && lethalEv.Count > 0)
+        {
+            var lNames = new List<string>();
+            foreach (JsonNode? ln in lethalEv)
+            {
+                int ar = ReadInt(ln, -1);
+                if (ar >= 0) lNames.Add(LabelFor(ar, labels, $"#{ar}"));
+            }
+            if (lNames.Count > 0)
+            {
+                sb.AppendLine((zh ? "▸ ⚠ 致命事件选项警告：" : "▸ ⚠ Lethal event option warning: ") + string.Join(" / ", lNames));
+            }
+        }
+
         return sb.ToString().TrimEnd();
     }
 
@@ -1127,6 +1234,12 @@ public static class LearningCoach
 
         if (explainReply != null)
         {
+            int exAlt = ReadInt(explainReply["alt_row"], -1);
+            int top2Row = reply["policy_dist"] is JsonObject pd2 ? ReadInt(pd2["top2_row"], -1) : -1;
+            if (exAlt >= 0 && exAlt < labels.Count && exAlt != top2Row)
+            {
+                sb.AppendLine($"UserSelectedCompareBranch: The player specifically asked why Top-1 is preferred over [{labels[exAlt]}]; focus your branch comparison directly on Top-1 vs [{labels[exAlt]}].");
+            }
             string cfText = FormatCounterfactuals(explainReply, labels, zh: false);
             if (cfText.Length > 0) sb.AppendLine(cfText);
             string caText = FormatCausalAndAttention(explainReply, labels, zh: false);

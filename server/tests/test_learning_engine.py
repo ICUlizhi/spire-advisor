@@ -873,6 +873,132 @@ class TestEndToEndLearningEngineAndTCP(unittest.TestCase):
         self.assertTrue(ex["ok"])
         self.assertIn("orbs", {d["group"] for d in ex["causal_drivers"]})
 
+    def test_distinct_branches_compare_row_guard_and_refined_roles(self) -> None:
+        vh, ch = int(self.vocab.hash), int(self.catalog.hash)
+        silent = self._id("character", "SILENT")
+        strike = self._id("card", "STRIKE_SILENT")
+        defend = self._id("card", "DEFEND_SILENT")
+        blade = self._id("card", "BLADE_DANCE")
+
+        # 1. Duplicate-card combat frame: distinct_branches collapses duplicate Strike copies,
+        #    compare_row selects a 3rd distinct branch, and rejects duplicate/banned compare_row.
+        fb = self._enrich(
+            _pack_obs_frame(
+                vocab_hash=vh, catalog_hash=ch, episode_id=98, step_id=1,
+                kind=int(S.Kind.COMBAT), in_combat=True, floor=4,
+                seats=[(0, silent, 3)], creatures=[(0, 1, 50, 0), (-1, 1, 28, 0)],
+                cards=[
+                    (int(S.Zone.HAND), 0, 1, strike, 0),
+                    (int(S.Zone.HAND), 1, 1, strike, 0),
+                    (int(S.Zone.HAND), 2, 1, defend, 0),
+                    (int(S.Zone.HAND), 3, 1, blade, 0),
+                ],
+                map_nodes=3,
+                actions=[
+                    (int(S.Verb.PLAY_CARD), 0, 1),
+                    (int(S.Verb.PLAY_CARD), 1, 1),
+                    (int(S.Verb.PLAY_CARD), 2, -1),
+                    (int(S.Verb.PLAY_CARD), 3, -1),
+                    (int(S.Verb.END_TURN), -1, -1),
+                ],
+                include_forecast=True, include_calc=True, include_struct_ref=True,
+                include_public_v2=True, include_calc5=True, include_calc6=True,
+            ),
+            hp=50, max_hp=70, card_src_rows={0: 0, 1: 1, 2: 2, 3: 3},
+        )
+        r = self.eng.infer(req_id=90, game="compare_branch_test", frame_bytes=fb)
+        self.assertTrue(r["ok"])
+        dbs = r["policy_dist"]["distinct_branches"]
+        # 5 raw actions (2 identical Strikes + Defend + Blade Dance + End Turn) -> 4 distinct branches!
+        self.assertEqual(len(dbs), 4)
+        self.assertEqual(sum(int(b["copies"]) for b in dbs), 5)
+        self.assertAlmostEqual(sum(float(b["prob"]) for b in dbs), 1.0, places=3)
+        top_row = int(dbs[0]["row"])
+        third_row = int(dbs[2]["row"])
+        ex_custom = self.eng.explain(req_id=91, game="compare_branch_test", compare_row=third_row)
+        self.assertTrue(ex_custom["ok"])
+        self.assertEqual(int(ex_custom["alt_row"]), third_row)
+        # If top_row is one of the duplicate Strikes (0 or 1), requesting the other copy as compare_row must fall back to #2!
+        if top_row in (0, 1):
+            dup_copy = 1 - top_row
+            ex_dup = self.eng.explain(req_id=92, game="compare_branch_test", compare_row=dup_copy)
+            self.assertTrue(ex_dup["ok"])
+            self.assertNotEqual(int(ex_dup["alt_row"]), dup_copy)
+
+        # 2. CARD_SELECT HAND_DISCARD refined roles (discard_attack / discard_block)
+        fb_dis = self._enrich(
+            _pack_obs_frame(
+                vocab_hash=vh, catalog_hash=ch, episode_id=99, step_id=1,
+                kind=int(S.Kind.CARD_SELECT), kind_sub=int(S.CardSelectSub.HAND_DISCARD), in_combat=True, floor=4,
+                seats=[(0, silent, 2)], creatures=[(0, 1, 50, 0), (-1, 1, 28, 0)],
+                cards=[
+                    (int(S.Zone.HAND), 0, 1, strike, 0),
+                    (int(S.Zone.HAND), 1, 1, defend, 0),
+                ],
+                map_nodes=3,
+                actions=[
+                    (int(S.Verb.SELECT_CARD), 0, -1),
+                    (int(S.Verb.SELECT_CARD), 1, -1),
+                ],
+                include_forecast=True, include_calc=True, include_struct_ref=True,
+                include_public_v2=True, include_calc5=True, include_calc6=True,
+            ),
+            hp=50, max_hp=70, card_src_rows={0: 0, 1: 1},
+        )
+        fr_dis = parse_frame(fb_dis, verify_hashes=False)
+        r_atk = le._classify_action_role(fr_dis, 0, self.vocab, self.catalog, set())
+        r_blk = le._classify_action_role(fr_dis, 1, self.vocab, self.catalog, set())
+        self.assertEqual(r_atk, "discard_attack")
+        self.assertEqual(r_blk, "discard_block")
+
+        # 3. EVENT lethal option flagging + CRYSTAL_CLICK big/small roles (vocab enum:CrystalSphereToolType)
+        fb_ev = _pack_obs_frame(
+            vocab_hash=vh, catalog_hash=ch, episode_id=100, step_id=1,
+            kind=int(S.Kind.EVENT), in_combat=False, floor=7,
+            seats=[(0, silent, 3)],
+            cards=[(int(S.Zone.DECK), -1, 5, strike, 0)],
+            map_nodes=3,
+            actions=[(int(S.Verb.CHOOSE_OPTION), 0, -1), (int(S.Verb.CHOOSE_OPTION), 1, -1)],
+            include_forecast=True, include_calc=True, include_struct_ref=True,
+            include_public_v2=True, include_calc5=True, include_calc6=True,
+        )
+        fr_ev = parse_frame(fb_ev, verify_hashes=False)
+        t_e = [le._tbl(fr_ev, i).copy() for i in range(int(S.N_TABLES))]
+        opts_e = np.zeros((2, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
+        opts_e[:, int(S.OptionCol.VAR_OFF)] = -1
+        opts_e[:, int(S.OptionCol.REF_OFF)] = -1
+        opts_e[0, int(S.OptionCol.KIND)] = int(S.OptionKind.EVENT_OPTION)
+        opts_e[0, int(S.OptionCol.FLAGS)] = int(S.OptionFlag.LETHAL)
+        opts_e[1, int(S.OptionCol.KIND)] = int(S.OptionKind.EVENT_OPTION)
+        t_e[int(S.Table.OPTIONS)] = opts_e
+        t_e[int(S.Table.ACTIONS)][0, int(S.ActionCol.SRC_TABLE)] = int(S.Table.OPTIONS)
+        t_e[int(S.Table.ACTIONS)][0, int(S.ActionCol.SRC_ROW)] = 0
+        t_e[int(S.Table.ACTIONS)][1, int(S.ActionCol.SRC_TABLE)] = int(S.Table.OPTIONS)
+        t_e[int(S.Table.ACTIONS)][1, int(S.ActionCol.SRC_ROW)] = 1
+        fr_ev2 = le.repack_frame(fr_ev, tables=t_e)
+        facts_ev = le.extract_tactical_facts(fr_ev2, self.vocab, self.catalog)
+        self.assertEqual(facts_ev.get("event_lethal_rows"), [0])
+
+        big_id = self._id("enum:CrystalSphereToolType", "Big")
+        small_id = self._id("enum:CrystalSphereToolType", "Small")
+        fb_cr = _pack_obs_frame(
+            vocab_hash=vh, catalog_hash=ch, episode_id=101, step_id=1,
+            kind=int(S.Kind.CRYSTAL), in_combat=False, floor=8,
+            seats=[(0, silent, 3)],
+            cards=[(int(S.Zone.DECK), -1, 5, strike, 0)],
+            map_nodes=3,
+            actions=[(int(S.Verb.CRYSTAL_CLICK), 0, -1), (int(S.Verb.CRYSTAL_CLICK), 1, -1)],
+            include_forecast=True, include_calc=True, include_struct_ref=True,
+            include_public_v2=True, include_calc5=True, include_calc6=True,
+        )
+        fr_cr = parse_frame(fb_cr, verify_hashes=False)
+        t_cr = [le._tbl(fr_cr, i).copy() for i in range(int(S.N_TABLES))]
+        t_cr[int(S.Table.ACTIONS)][0, int(S.ActionCol.AUX)] = big_id
+        t_cr[int(S.Table.ACTIONS)][1, int(S.ActionCol.AUX)] = small_id
+        fr_cr2 = le.repack_frame(fr_cr, tables=t_cr)
+        self.assertEqual(le._classify_action_role(fr_cr2, 0, self.vocab, self.catalog, set()), "crystal_big")
+        self.assertEqual(le._classify_action_role(fr_cr2, 1, self.vocab, self.catalog, set()), "crystal_small")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -381,11 +381,18 @@ _ROLE_ZH = {
     "map_treasure": "走宝箱",
     "map_boss": "进Boss",
     "select_card": "选定卡牌",
+    "discard_status": "弃状态/诅咒",
+    "discard_attack": "弃攻击牌",
+    "discard_block": "弃防御牌",
+    "discard_other": "弃功能牌",
     "confirm": "确认提交",
     "event_opt": "事件选项",
     "reward_take": "领取奖励",
     "treasure_relic": "拿取遗物",
     "bundle_take": "拿取卡包",
+    "open_chest": "打开宝箱",
+    "crystal_big": "大范围占卜",
+    "crystal_small": "精准占卜",
     "proceed": "继续前进",
     "other": "其他动作",
 }
@@ -419,11 +426,18 @@ _ROLE_EN = {
     "map_treasure": "Treasure",
     "map_boss": "Boss",
     "select_card": "Select Card",
+    "discard_status": "Discard Status/Curse",
+    "discard_attack": "Discard Attack",
+    "discard_block": "Discard Block",
+    "discard_other": "Discard Utility",
     "confirm": "Confirm",
     "event_opt": "Event Opt",
     "reward_take": "Take Reward",
     "treasure_relic": "Take Relic",
     "bundle_take": "Take Bundle",
+    "open_chest": "Open Chest",
+    "crystal_big": "Big Divine",
+    "crystal_small": "Small Divine",
     "proceed": "Proceed",
     "other": "Other",
 }
@@ -477,9 +491,32 @@ def _classify_action_role(
     if verb == int(S.Verb.PROCEED):
         return "shop_leave" if kind == int(S.Kind.SHOP) else "proceed"
     if verb == int(S.Verb.SELECT_CARD):
+        if int(frame.kind_sub) == int(S.CardSelectSub.HAND_DISCARD) and stbl == int(S.Table.CARDS):
+            cards = _tbl(frame, int(S.Table.CARDS))
+            if 0 <= srow < len(cards):
+                cid = int(cards[srow, int(S.CardCol.CARD_ID)])
+                upg = int(cards[srow, int(S.CardCol.UPGRADE_LEVEL)])
+                ctype = _card_type_str(catalog, cid, upg)
+                if ctype in ("Status", "Curse"):
+                    return "discard_status"
+                if ctype == "Attack":
+                    return "discard_attack"
+                if _card_gains_block(catalog, cid, upg):
+                    return "discard_block"
+                return "discard_other"
         return "select_card"
     if verb == int(S.Verb.CONFIRM_SELECTION):
         return "confirm"
+    if verb == int(S.Verb.OPEN_CHEST):
+        return "open_chest"
+    if verb == int(S.Verb.CRYSTAL_CLICK):
+        aux = int(a[int(S.ActionCol.AUX)])
+        tname = _vocab_name(vocab, "enum:CrystalSphereToolType", aux).upper()
+        if "BIG" in tname:
+            return "crystal_big"
+        if "SMALL" in tname:
+            return "crystal_small"
+        return "crystal_big" if aux == 0 else "crystal_small"
     if verb == int(S.Verb.TRAVEL):
         nodes = _tbl(frame, int(S.Table.MAP_NODES))
         if stbl == int(S.Table.MAP_NODES) and 0 <= srow < len(nodes):
@@ -534,6 +571,8 @@ def _classify_action_role(
                 return "treasure_relic"
             if okind == int(S.OptionKind.BUNDLE):
                 return "bundle_take"
+            if okind == int(S.OptionKind.CONFIRM_CHOICE):
+                return "confirm"
         return "other"
     return "other"
 
@@ -812,6 +851,21 @@ def analyze_policy_dist(
         if v["prob"] >= 0.02
     ]
 
+    b1_lse = float(b1["lse_logit"])
+    distinct_branches: list[dict[str, Any]] = []
+    for br in branches_order[:5]:
+        r_key = str(br["role"])
+        dl = 0.0 if br is b1 else min(0.0, float(br["lse_logit"]) - b1_lse)
+        distinct_branches.append({
+            "row": int(br["row"]),
+            "prob": round(float(br["prob"]), 4),
+            "copies": int(br["copies"]),
+            "delta_logit": round(_finite(dl, 0.0), 3),
+            "role": r_key,
+            "role_zh": _ROLE_ZH.get(r_key, r_key),
+            "role_en": _ROLE_EN.get(r_key, r_key),
+        })
+
     return {
         "n_legal": n_legal,
         "n_distinct": n_distinct,
@@ -830,6 +884,7 @@ def analyze_policy_dist(
         "conviction": conviction,
         "top_role": top_role,
         "alt_branch_row": alt_branch_row,
+        "distinct_branches": distinct_branches,
         "role_mass": role_mass[:6],
         "target_mass": target_mass[:5],
         "card_family_mass": card_family_mass,
@@ -1370,6 +1425,17 @@ def extract_tactical_facts(
             "post_heal_hp": hp + eff_heal,
             "post_heal_pct": round((hp + eff_heal) / max_hp, 3),
         }
+
+    elif kind == int(S.Kind.EVENT):
+        lethal_rows: list[int] = []
+        for ai in range(len(acts)):
+            if int(acts[ai, int(S.ActionCol.VERB)]) != int(S.Verb.CHOOSE_OPTION):
+                continue
+            srow = int(acts[ai, int(S.ActionCol.SRC_ROW)])
+            if 0 <= srow < len(opts) and (int(opts[srow, int(S.OptionCol.FLAGS)]) & int(S.OptionFlag.LETHAL)):
+                lethal_rows.append(ai)
+        if lethal_rows:
+            facts["event_lethal_rows"] = lethal_rows
 
     return facts
 
@@ -2890,6 +2956,7 @@ _SRC_TBL_TO_ENT = {
     int(S.Table.ORBS): int(Ent.ORB),
     int(S.Table.MAP_NODES): int(Ent.MAP_NODE),
     int(S.Table.OPTIONS): int(Ent.OPTION),
+    int(S.Table.CELLS): int(Ent.CELL),
 }
 
 
@@ -2922,6 +2989,7 @@ def _extract_attention_entities(
     nodes = _tbl(frame, int(S.Table.MAP_NODES))
     opts = _tbl(frame, int(S.Table.OPTIONS))
     orbs = _tbl(frame, int(S.Table.ORBS))
+    cells = _tbl(frame, int(S.Table.CELLS))
 
     ent_counters: dict[int, int] = {}
     tok_lookup: dict[tuple[int, int], int] = {}
@@ -2994,6 +3062,12 @@ def _extract_attention_entities(
                 name = f"Bundle#{row_idx + 1}"
             else:
                 name = _pretty_id(_vocab_name(vocab, "shop_section", key_id)) or f"Option#{row_idx}"
+        elif et == int(Ent.CELL) and row_idx < len(cells):
+            cx = int(cells[row_idx, int(S.CellCol.X)]) + 1
+            cy = int(cells[row_idx, int(S.CellCol.Y)]) + 1
+            hid = bool(cells[row_idx, int(S.CellCol.HIDDEN)])
+            kind_str = "占卜格"
+            name = f"({cy}行{cx}列{'?' if hid else '显'})"
 
         if name:
             tok_meta[ti] = (kind_str, name)
@@ -3533,6 +3607,7 @@ def synthesize_expert_brief(
     causal_drivers: list[dict[str, Any]],
     attention_top: list[dict[str, Any]],
     step_review: Mapping[str, Any] | None = None,
+    is_custom_alt: bool = False,
 ) -> dict[str, Any]:
     """Produce concise, mathematically grounded zh/en expert takeaways (zero generic filler)."""
     conv = str(policy_dist.get("conviction", "clear"))
@@ -3602,26 +3677,29 @@ def synthesize_expert_brief(
     if causal_drivers:
         sig = [d for d in causal_drivers if abs(d["delta_margin"]) >= 0.12 or d["flipped"]][:3]
         if sig:
+            alt_zh = "对比分支" if is_custom_alt else "次选"
+            alt_en = "COMPARED" if is_custom_alt else "ALT"
+
             def _fmt_driver_zh(d: Mapping[str, Any]) -> str:
                 dm = float(d["delta_margin"])
                 grp = str(d.get("group", ""))
                 pm = str(d.get("probe_mode", ""))
                 if d["flipped"]:
                     if grp == "block_pressure":
-                        return f"{d['label_zh']}【满盾无伤即翻转选次选】(Δz {dm:+.2f})"
+                        return f"{d['label_zh']}【满盾无伤即翻转选{alt_zh}】(Δz {dm:+.2f})"
                     if grp == "energy_bottleneck":
-                        return f"{d['label_zh']}【多1费即翻转选次选】(Δz {dm:+.2f})"
+                        return f"{d['label_zh']}【多1费即翻转选{alt_zh}】(Δz {dm:+.2f})"
                     if grp == "hp_budget":
-                        return f"{d['label_zh']}【满血即翻转选次选】(Δz {dm:+.2f})"
+                        return f"{d['label_zh']}【满血即翻转选{alt_zh}】(Δz {dm:+.2f})"
                     if grp == "gold_budget":
-                        tag = "【清零金币即翻转选次选】" if pm == "gold_zero" else "【金币充裕(+300G)即翻转选次选】"
+                        tag = f"【清零金币即翻转选{alt_zh}】" if pm == "gold_zero" else f"【金币充裕(+300G)即翻转选{alt_zh}】"
                         return f"{d['label_zh']}{tag}(Δz {dm:+.2f})"
                     if grp == "orbs":
-                        return f"{d['label_zh']}【清空充能球即翻转选次选】(Δz {dm:+.2f})"
-                    return f"{d['label_zh']}【屏蔽即翻转选次选】(Δz {dm:+.2f})"
+                        return f"{d['label_zh']}【清空充能球即翻转选{alt_zh}】(Δz {dm:+.2f})"
+                    return f"{d['label_zh']}【屏蔽即翻转选{alt_zh}】(Δz {dm:+.2f})"
                 if dm > 0:
                     return f"{d['label_zh']}→支撑首选(Δz +{dm:.2f})"
-                return f"{d['label_zh']}→拉向次选(但被首选压过, Δz {dm:+.2f})"
+                return f"{d['label_zh']}→拉向{alt_zh}(但被首选压过, Δz {dm:+.2f})"
 
             def _fmt_driver_en(d: Mapping[str, Any]) -> str:
                 dm = float(d["delta_margin"])
@@ -3629,20 +3707,20 @@ def synthesize_expert_brief(
                 pm = str(d.get("probe_mode", ""))
                 if d["flipped"]:
                     if grp == "block_pressure":
-                        return f"{d['label_en']} [FULL BLOCK FLIPS TO ALT] (Δz {dm:+.2f})"
+                        return f"{d['label_en']} [FULL BLOCK FLIPS TO {alt_en}] (Δz {dm:+.2f})"
                     if grp == "energy_bottleneck":
-                        return f"{d['label_en']} [+1 ENERGY FLIPS TO ALT] (Δz {dm:+.2f})"
+                        return f"{d['label_en']} [+1 ENERGY FLIPS TO {alt_en}] (Δz {dm:+.2f})"
                     if grp == "hp_budget":
-                        return f"{d['label_en']} [FULL HP FLIPS TO ALT] (Δz {dm:+.2f})"
+                        return f"{d['label_en']} [FULL HP FLIPS TO {alt_en}] (Δz {dm:+.2f})"
                     if grp == "gold_budget":
-                        tag = "[AT 0G FLIPS TO ALT]" if pm == "gold_zero" else "[WITH +300G FLIPS TO ALT]"
+                        tag = f"[AT 0G FLIPS TO {alt_en}]" if pm == "gold_zero" else f"[WITH +300G FLIPS TO {alt_en}]"
                         return f"{d['label_en']} {tag} (Δz {dm:+.2f})"
                     if grp == "orbs":
-                        return f"{d['label_en']} [WITHOUT ORBS FLIPS TO ALT] (Δz {dm:+.2f})"
-                    return f"{d['label_en']} [FLIPS TO ALT] (Δz {dm:+.2f})"
+                        return f"{d['label_en']} [WITHOUT ORBS FLIPS TO {alt_en}] (Δz {dm:+.2f})"
+                    return f"{d['label_en']} [FLIPS TO {alt_en}] (Δz {dm:+.2f})"
                 if dm > 0:
                     return f"{d['label_en']} supports Top1 (Δz +{dm:.2f})"
-                return f"{d['label_en']} pulls toward Alt (overcome, Δz {dm:+.2f})"
+                return f"{d['label_en']} pulls toward {alt_en.title()} (overcome, Δz {dm:+.2f})"
 
             d0 = sig[0]
             if not driver_short_zh:
@@ -3650,8 +3728,8 @@ def synthesize_expert_brief(
                 driver_short_en = f"Driver: {_fmt_driver_en(d0)}"
             d_zh = "；".join(_fmt_driver_zh(d) for d in sig)
             d_en = "; ".join(_fmt_driver_en(d) for d in sig)
-            lines_zh.append(f"因果归因（对比首选与次选）：{d_zh}。")
-            lines_en.append(f"Causal drivers (Top1 vs Alt): {d_en}.")
+            lines_zh.append(f"因果归因（对比首选与{alt_zh}）：{d_zh}。")
+            lines_en.append(f"Causal drivers (Top1 vs {alt_en.title()}): {d_en}.")
 
     # 3. Ground-Truth Combat / Route / Pile Facts
     combat = facts.get("combat")
@@ -3764,7 +3842,14 @@ def explain_frame(
     facts = last_resp.get("tactical_facts") or extract_tactical_facts(frame, vocab, catalog, removal_rule)
 
     top_row = int(policy_dist.get("top1_row", actions_sorted[0]["row"] if actions_sorted else -1))
-    alt_row = compare_row if (0 <= compare_row < frame.n_actions and compare_row != top_row) else int(
+    banned_rows = {int(a["row"]) for a in actions_sorted if a.get("banned")}
+    valid_compare = (
+        0 <= compare_row < frame.n_actions
+        and compare_row != top_row
+        and compare_row not in banned_rows
+        and (top_row < 0 or _action_equiv_key(frame, compare_row) != _action_equiv_key(frame, top_row))
+    )
+    alt_row = compare_row if valid_compare else int(
         policy_dist.get("alt_branch_row", policy_dist.get("top2_row", -1))
     )
 
@@ -3846,6 +3931,7 @@ def explain_frame(
         causal_drivers=causal_drivers,
         attention_top=attention_top,
         step_review=last_resp.get("step_review"),
+        is_custom_alt=(alt_row >= 0 and alt_row != int(policy_dist.get("top2_row", -1))),
     )
 
     elapsed_ms = (time.perf_counter_ns() - t0) / 1e6

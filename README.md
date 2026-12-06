@@ -18,10 +18,10 @@
 - **Real-Time AI HUD (`F8` / `F7`)**: Ranked Top-8 legal actions (plus End Turn / Potions), run win probability `P(Win)`, value `V`, combat post-fight HP prediction, remaining floors estimate, and millisecond inference latency. Left-drag to move (position saved automatically).
 - **In-Game Settings Menu (`F11` or HUD `⚙` button)**: Adjust all 12 timing/delay settings (combat card, end turn, card select, map travel, macro choices, shop open wait, auto-proceed, game-over pause, menu auto-start, scan interval, hover-tooltip auto-clear, anti-double-click guard) with sliders + `-`/`+` step buttons, 4 speed presets, quick toggles, live real-time application, automatic persistence, and one-click Reset Defaults.
 - **Grandmaster Learning Mode (`F5`, OFF by default)**: Built for veteran A10 players to learn high-level strategy from SpireNet's full neural distributions rather than basic rules:
-  - **Full HL-Gauss Value Distribution (`val_dist`)**: Exposes the 51-bin critic histogram directly (`q10 / q50 / q90`, `σ`, `CVaR10`, collapse tail `P(V<0)`, bimodality / risk profile, and a live sparkline) alongside full legal policy decomposition (conviction tier, effective branches, role mass, multi-enemy target mass).
-  - **Batched Macro Counterfactuals & Causal Ablation (`op="explain"`)**: Synthesizes post-choice frames on Card Reward / Rest / Shop / Map to report per-option counterfactual `ΔP(Win)`, `ΔV`, `Δq10`, and `ΔP(Win)/100G`; on Combat & Macro runs semantic group occlusion (`current_intents`, `forecast`, `hp_budget`, `deck_core`, `draw_pile`, `discard_exhaust`, `other_hand`, `potions`, `relics`, `powers`, `route_boss`) + last-layer transformer attention to prove *why* Top-1 beats the runner-up.
-  - **Post-Move Review & Blind Quiz Mode (`learning_blind_mode`)**: Grades every human move right after execution (`★ Top` / `◎ Book` / `△ Inaccuracy` / `▲ Mistake` / `⚠ Blunder`) with realized `ΔP(Win)`, `ΔV`, `Δq10`, deterministic vs stochastic tagging, and a run-wide Key Divergences log.
-  - **On-Demand Streaming Kimi Coach (Fast ~4s / Deep Think ~13s)**: Sends the full distribution packet, counterfactuals, causal drivers, and exact localized STS2 card/relic/potion texts only on manual click; supports `KIMI_API_KEY` / `KIMI_BASE_URL`, `F11` Settings, or automatic local `~/.kimi/config.toml` discovery. Default model: `kimi-k3`.
+  - **Full HL-Gauss Value Distribution (`val_dist`)**: Exposes the 51-bin critic histogram directly (`q10 / q50 / q90`, `σ`, `CVaR10`, collapse tail `P(V<0)`, bimodality / risk profile, and a live sparkline) alongside duplicate-deduplicated legal policy decomposition (exact `logsumexp` branch log-odds, conviction tier, effective branches, role mass, multi-enemy target mass, Calc6/FoeCalc6 tactical breakpoints, and Regent/Fool/Defect class resources).
+  - **Single-Batch Macro Counterfactuals, Causal Ablation & Interactive "Compare vs" Picker (`op="explain"`)**: Fuses macro counterfactuals (Card Reward / Rest / Stay-in-Shop / Treasure / Bundle / Deck Upgrade & Removal — reporting per-option `ΔP(Win)`, `ΔV`, `Δq10`, and `ΔP(Win)/100G` with exact multiset deck updates) and semantic causal probes (`current_intents`, `block_pressure`, `energy_bottleneck`, `orbs`, `forecast`, `hp_budget`, `gold_budget`, `deck_core`, `draw_pile`, `discard_exhaust`, `other_hand`, `potions`, `relics`, `powers`, `route_boss`) + last-layer contrastive attention into one batched forward pass (~50–130 ms on Apple Silicon MPS). Click any alternative branch chip in the **Compare vs** bar to re-run causal attribution & Kimi comparison specifically against the line *you* were considering.
+  - **Post-Move Review, Blind Quiz (`learning_blind_mode`), Divergence Navigator & Markdown Export**: Grades every human move right after execution (`★ Top` / `◎ Book` / `△ Inaccuracy` / `▲ Mistake` / `⚠ Blunder`) with realized `ΔP(Win)`, `ΔV`, `Δq10`, deterministic vs stochastic tagging, a live Run Accuracy Scorecard, interactive Key-Divergence browser (`◀ Prev` / `▶ Next` / `🔥 Worst`), and 1-click Markdown report export (`💾 Export`).
+  - **On-Demand Streaming Kimi Coach (Fast ~4s / Deep Think ~13s)**: Sends the full distribution packet, counterfactuals, causal drivers, and exact live formatted STS2 card/relic/potion/event texts only on manual click; supports `KIMI_API_KEY` / `KIMI_BASE_URL`, `F11` Settings, or automatic local `~/.kimi/config.toml` discovery. Default model: `kimi-k3`.
 - **On-Screen Top-K UI Highlights (`F6`)**: Pulsing gold frame + percentage badge on the #1 recommended card, map node, potion, shop slot, event option, rest option, reward, or card selection (with red target marker on the targeted enemy), plus #2/#3 blue badges. Purely mouse-transparent.
 - **Single-Step Assist (`F9`, OFF by default)**: Enable via the in-game Settings menu (`F11`) or `"assist_click_enabled": true` in config to execute the #1 recommended action one click at a time.
 - **Watchable Auto-Play (`F10`, OFF by default)**: Human-paced automatic play through the game's normal UI entry points, with configurable delays, hover-tooltip anti-blocking hygiene (never hijacks OS cursor), automatic shop inventory opening before purchases, `CardSelect` anti-stall handling, Fairy-in-a-Bottle / Lizard Tail revival guard, Trial event popup guard, duplicate-card argmax parity, optional `auto_restart` (OFF by default; defaults to `AUTO` / `-1` follow-last-run), and optional `background_keep_alive` while auto-play is active.
@@ -43,6 +43,7 @@ spire-advisor/
 ├── server/                  # Lightweight local Python TCP inference server (no web/broadcast bloat)
 │   ├── advisor_server.py    # TCP server CLI (default 127.0.0.1:47800)
 │   ├── infer.py             # Checkpoint loader, CycleBan + PublicHistory, SpireNet forward, UXGuard v6
+│   ├── learning_engine.py   # HL-Gauss val_dist, dedup policy_dist, fused CF + causal ablation, step review
 │   ├── mirror_probe.py      # Pure-stdlib parallel PyPI/PyTorch mirror speed probe & SHA-256 wheel verifier
 │   ├── protocol.py          # Length-prefixed TCP wire protocol
 │   ├── ux_guard.py          # UXGuard v6 zero-loss inference polish
@@ -151,6 +152,7 @@ Most timing & behavior settings can be adjusted live in-game via **`F11`** (or t
 | `scan_interval_ms` | `100` | Decision-point scan interval in ms |
 | `top_n` | `8` | Max ranked actions shown in HUD |
 | `learning_mode_enabled` / `learning_blind_mode` / `learning_auto_explain` | `false` / `false` / `true` | Toggle F5 Grandmaster Learning panel, Blind Quiz (hide spoilers until you act), and automatic `op="explain"` counterfactual/causal analysis |
+| `learning_x` / `learning_y` | `-1` / `-1` | Saved Learning panel position (`-1` = auto-place; saved automatically on drag) |
 | `kimi_base_url` / `kimi_api_key` / `kimi_model` / `kimi_thinking_mode` | `""` / `""` / `"kimi-k3"` / `"fast"` | Optional streaming Kimi coaching endpoint, token, model, and default speed (`"fast"` / `"deep"`); env vars (`KIMI_API_KEY`/`KIMI_BASE_URL`) and `~/.kimi/config.toml` fallback supported |
 | `highlight_key` / `detail_key` / `toggle_key` / `assist_key` / `autoplay_key` / `settings_key` / `learning_key` | `F6` / `F7` / `F8` / `F9` / `F10` / `F11` / `F5` | Hotkeys (Godot `Key` names) |
 | `highlight_enabled` / `highlight_top_k` | `true` / `3` | On-screen UI highlight toggle & count |
@@ -196,6 +198,7 @@ process_frame ─► Scanner (Combat/Rewards/Map/Shop/
 
 ```powershell
 python -B server\tests\test_server.py
+python -B server\tests\test_learning_engine.py
 ```
 
 Tests bind an ephemeral localhost port (`0`), run self-contained synthetic `SpireNet` TCP protocol checks (`hello`, `infer`, caching, `CycleBan`, error recovery, `reset`), and validate UXGuard rules against the real v0.114.0 `vocab/vocab.json`.

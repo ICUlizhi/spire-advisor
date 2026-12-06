@@ -27,11 +27,17 @@ public sealed class LearningPanel
     private readonly Label _deepBadge;
     private readonly Button _reExplainBtn;
     private readonly Button _copyIntentBtn;
+    private readonly HFlowContainer _compareBar;
     private readonly Label _intentLabel;
 
     // Tab 1: Post-Move Review & Run Key Divergences
     private readonly VBoxContainer _tabReview;
     private readonly Label _reviewScorecardLabel;
+    private readonly Button _revPrevBtn;
+    private readonly Button _revNextBtn;
+    private readonly Button _revWorstBtn;
+    private readonly Button _exportReviewBtn;
+    private readonly Label _reviewTargetHeader;
     private readonly Label _reviewLatestLabel;
     private readonly Label _reviewHistoryLabel;
     private readonly Button _kimiReviewBtn;
@@ -52,6 +58,7 @@ public sealed class LearningPanel
     private readonly Button _blindButton;
     private readonly Button _expandButton;
     private readonly float _scale;
+    private readonly Vector2 _savedPos;
     private bool _dragging;
     private Vector2 _dragOffset;
     private bool _positioned;
@@ -59,18 +66,30 @@ public sealed class LearningPanel
     private int _activeTab;
     private bool _blindMode;
     private int _divergenceCount;
+    private StepReviewEntry? _latestReview;
+    private readonly List<StepReviewEntry> _divergences = new List<StepReviewEntry>();
+    private int _selectedDivIndex = -1;
 
     public Action? CloseRequested;
     public Action? OpenSettingsRequested;
     public Action? BlindToggleRequested;
     public Action? DeepExplainRequested;
+    public Action<int>? CompareBranchRequested;
     public Action<bool>? KimiRequested; // bool deep
-    public Action<bool?>? KimiReviewRequested; // null = respect cfg.KimiThinkingMode
+    public Action<StepReviewEntry?, bool?>? KimiReviewRequested; // explicit divergence (or null=default), deep override (or null=config)
+    public Action? ExportReviewRequested;
+    public Action<Vector2>? Moved;
     public bool Visible => _layer.Visible;
 
-    public LearningPanel(Node parent, float scale)
+    private StepReviewEntry? ActiveReviewTarget =>
+        (_selectedDivIndex >= 0 && _selectedDivIndex < _divergences.Count)
+            ? _divergences[_selectedDivIndex]
+            : _latestReview;
+
+    public LearningPanel(Node parent, float scale, Vector2 savedPos)
     {
         _scale = Math.Clamp(scale, 0.65f, 1.8f);
+        _savedPos = savedPos;
         bool zh = Labels.Chinese;
         _layer = new CanvasLayer { Layer = 92, Name = "SpireAdvisorLearning", Visible = false };
         parent.AddChild(_layer);
@@ -173,6 +192,15 @@ public sealed class LearningPanel
         _reExplainBtn.Pressed += () => DeepExplainRequested?.Invoke();
         _copyIntentBtn = MakeButton(intentTools, zh ? "📋 复制" : "📋 Copy", Hud.Cream);
         _copyIntentBtn.Pressed += () => CopyToClipboard(_intentLabel.Text, _copyIntentBtn);
+        _compareBar = new HFlowContainer
+        {
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            Visible = false,
+        };
+        _compareBar.AddThemeConstantOverride("h_separation", (int)(5 * _scale));
+        _compareBar.AddThemeConstantOverride("v_separation", (int)(4 * _scale));
+        _tabIntent.AddChild(_compareBar);
         _intentLabel = MakeLabel(_tabIntent, "", 13, Hud.Cream);
 
         // Tab 1: Post-Move Review & Divergences
@@ -180,6 +208,22 @@ public sealed class LearningPanel
         _tabReview.AddThemeConstantOverride("separation", (int)(6 * _scale));
         _body.AddChild(_tabReview);
         _reviewScorecardLabel = MakeLabel(_tabReview, zh ? "本局统计：尚无出手记录" : "Run accuracy: no moves recorded yet", 12, Hud.Good, true);
+        HBoxContainer revNav = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        revNav.AddThemeConstantOverride("separation", (int)(4 * _scale));
+        _tabReview.AddChild(revNav);
+        _revPrevBtn = MakeButton(revNav, zh ? "◀ 上条" : "◀ Prev", Hud.Gold);
+        _revPrevBtn.Disabled = true;
+        _revPrevBtn.Pressed += () => StepSelectedDivergence(-1);
+        _revNextBtn = MakeButton(revNav, zh ? "▶ 下条" : "▶ Next", Hud.Gold);
+        _revNextBtn.Disabled = true;
+        _revNextBtn.Pressed += () => StepSelectedDivergence(1);
+        _revWorstBtn = MakeButton(revNav, zh ? "🔥 最大失误" : "🔥 Worst", Hud.Bad);
+        _revWorstBtn.Disabled = true;
+        _revWorstBtn.Pressed += SelectWorstDivergence;
+        _exportReviewBtn = MakeButton(revNav, zh ? "💾 导出复盘" : "💾 Export", Hud.Cream);
+        _exportReviewBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _exportReviewBtn.Pressed += () => ExportReviewRequested?.Invoke();
+
         HBoxContainer revTools = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         revTools.AddThemeConstantOverride("separation", (int)(6 * _scale));
         _tabReview.AddChild(revTools);
@@ -188,9 +232,9 @@ public sealed class LearningPanel
         _kimiReviewBtn.Pressed += () =>
         {
             SelectTab(3);
-            KimiReviewRequested?.Invoke(null);
+            KimiReviewRequested?.Invoke(ActiveReviewTarget, null);
         };
-        MakeLabel(_tabReview, zh ? "上一步复盘" : "Last Move Review", 12, Hud.Gold, true);
+        _reviewTargetHeader = MakeLabel(_tabReview, zh ? "上一步复盘" : "Last Move Review", 12, Hud.Gold, true);
         _reviewLatestLabel = MakeLabel(_tabReview, zh ? "出手一步后，此处会立即给出评级与实测 Δ胜率 / Δq10。" : "Make a move to see realized ΔP(Win), ΔV, Δq10, and move grade.", 13, Hud.Cream);
         _tabReview.AddChild(new HSeparator { MouseFilter = Control.MouseFilterEnum.Ignore });
         MakeLabel(_tabReview, zh ? "本局关键分歧榜" : "Run Key Divergences", 12, Hud.Gold, true);
@@ -220,7 +264,7 @@ public sealed class LearningPanel
         _tabKimi.AddChild(kimiRow2);
         _kimiDivBtn = MakeButton(kimiRow2, zh ? "🔍 复盘上步分歧" : "🔍 Review Last Move", Hud.Gold);
         _kimiDivBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        _kimiDivBtn.Pressed += () => KimiReviewRequested?.Invoke(null);
+        _kimiDivBtn.Pressed += () => KimiReviewRequested?.Invoke(ActiveReviewTarget, null);
         _copyKimiBtn = MakeButton(kimiRow2, zh ? "📋 复制" : "📋 Copy", Hud.Cream);
         _copyKimiBtn.Pressed += () => CopyToClipboard(_kimiText.Text, _copyKimiBtn);
         Button settingsBtn = MakeButton(kimiRow2, zh ? "⚙ Token (F11)" : "⚙ Token (F11)", Hud.Cream);
@@ -317,17 +361,18 @@ public sealed class LearningPanel
         _intentLabel.Text = exp.Intent;
         _buildLabel.Text = exp.Build;
         _copyIntentBtn.Text = zh ? "📋 复制" : "📋 Copy";
-        if (exp.HasDeepExplain)
+        RebuildCompareBar(exp.CompareBranches, zh);
+        if (deepPending)
+        {
+            _deepBadge.Text = zh ? "⟳ 正在计算反事实 Δ胜率 与 因果屏蔽归因…" : "⟳ Computing counterfactuals & causal ablation…";
+            _deepBadge.AddThemeColorOverride("font_color", Hud.Gold);
+        }
+        else if (exp.HasDeepExplain)
         {
             _deepBadge.Text = zh
                 ? $"✓ 深度归因已就绪（反事实+因果+注意力 · {exp.ExplainMs:0}ms）"
                 : $"✓ Deep explain ready ({exp.ExplainMs:0}ms)";
             _deepBadge.AddThemeColorOverride("font_color", Hud.Good);
-        }
-        else if (deepPending)
-        {
-            _deepBadge.Text = zh ? "⟳ 正在计算反事实 Δ胜率 与 因果屏蔽归因…" : "⟳ Computing counterfactuals & causal ablation…";
-            _deepBadge.AddThemeColorOverride("font_color", Hud.Gold);
         }
         else
         {
@@ -335,6 +380,45 @@ public sealed class LearningPanel
             _deepBadge.AddThemeColorOverride("font_color", Hud.Muted);
         }
         FitToViewport();
+    }
+
+    private void RebuildCompareBar(IReadOnlyList<CompareBranchOption> branches, bool zh)
+    {
+        foreach (Node child in _compareBar.GetChildren())
+        {
+            _compareBar.RemoveChild(child);
+            child.QueueFree();
+        }
+        if (branches == null || branches.Count == 0)
+        {
+            _compareBar.Visible = false;
+            return;
+        }
+        _compareBar.Visible = true;
+        Label prefix = MakeLabel(_compareBar, zh ? "对比分支:" : "Compare vs:", 11, Hud.Muted);
+        prefix.AutowrapMode = TextServer.AutowrapMode.Off;
+        prefix.SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin;
+        prefix.VerticalAlignment = VerticalAlignment.Center;
+        foreach (CompareBranchOption opt in branches)
+        {
+            int targetRow = opt.Row;
+            string txt = opt.Copies > 1
+                ? $"{opt.ShortLabel}×{opt.Copies} {opt.Prob * 100:0}%"
+                : $"{opt.ShortLabel} {opt.Prob * 100:0}%";
+            Color accent = opt.IsSelected ? Hud.Good : Hud.Gold;
+            Button btn = MakeButton(_compareBar, txt, accent);
+            btn.AddThemeFontSizeOverride("font_size", Math.Max(10, (int)(11 * _scale)));
+            StyleBoxFlat st = new StyleBoxFlat
+            {
+                BgColor = opt.IsSelected ? new Color(Hud.Good, 0.24f) : new Color(Hud.Gold, 0.08f),
+                BorderColor = new Color(accent, opt.IsSelected ? 0.90f : 0.45f),
+            };
+            st.SetBorderWidthAll(1);
+            st.SetCornerRadiusAll((int)(5 * _scale));
+            st.SetContentMarginAll(4 * _scale);
+            btn.AddThemeStyleboxOverride("normal", st);
+            btn.Pressed += () => CompareBranchRequested?.Invoke(targetRow);
+        }
     }
 
     public void SetDecisionChangedResetKimi()
@@ -354,9 +438,14 @@ public sealed class LearningPanel
     public void SetStepReview(StepReviewEntry latest, IReadOnlyList<StepReviewEntry> keyDivergences, RunReviewStats stats)
     {
         bool zh = Labels.Chinese;
-        _divergenceCount = keyDivergences.Count;
+        _latestReview = latest;
+        _divergences.Clear();
+        _divergences.AddRange(keyDivergences);
+        _selectedDivIndex = -1;
+        _divergenceCount = _divergences.Count;
         _tabButtons[1].Text = zh ? $"复盘({_divergenceCount})" : $"Review({_divergenceCount})";
         _reviewScorecardLabel.Text = stats.Format(zh);
+        _exportReviewBtn.Text = zh ? "💾 导出复盘" : "💾 Export";
 
         _reviewBanner.Visible = true;
         _reviewBanner.Text = (zh ? "上步：" : "Last: ") + latest.SummaryLine;
@@ -371,34 +460,116 @@ public sealed class LearningPanel
         };
         _reviewBanner.AddThemeColorOverride("font_color", bannerColor);
 
-        _reviewLatestLabel.Text = latest.DetailText;
-        if (keyDivergences.Count == 0)
+        RefreshReviewSelection();
+        FitToViewport();
+    }
+
+    private void StepSelectedDivergence(int delta)
+    {
+        if (_divergences.Count == 0) return;
+        if (_selectedDivIndex < 0)
+        {
+            _selectedDivIndex = delta < 0 ? _divergences.Count - 1 : 0;
+        }
+        else
+        {
+            _selectedDivIndex = (_selectedDivIndex + delta + _divergences.Count) % _divergences.Count;
+        }
+        RefreshReviewSelection();
+        FitToViewport();
+    }
+
+    private void SelectWorstDivergence()
+    {
+        if (_divergences.Count == 0) return;
+        int bestIdx = 0;
+        for (int i = 1; i < _divergences.Count; i++)
+        {
+            StepReviewEntry cur = _divergences[i];
+            StepReviewEntry best = _divergences[bestIdx];
+            double curLoss = cur.Stochastic ? 0.0 : cur.DeltaPwin;
+            double bestLoss = best.Stochastic ? 0.0 : best.DeltaPwin;
+            if (curLoss < bestLoss - 1e-6 || (Math.Abs(curLoss - bestLoss) <= 1e-6 && cur.HumanDeltaLogit < best.HumanDeltaLogit))
+            {
+                bestIdx = i;
+            }
+        }
+        _selectedDivIndex = bestIdx;
+        RefreshReviewSelection();
+        FitToViewport();
+    }
+
+    private void RefreshReviewSelection()
+    {
+        bool zh = Labels.Chinese;
+        bool hasDivs = _divergences.Count > 0;
+        _revPrevBtn.Disabled = !hasDivs;
+        _revNextBtn.Disabled = !hasDivs;
+        _revWorstBtn.Disabled = !hasDivs;
+
+        if (_selectedDivIndex >= 0 && _selectedDivIndex < _divergences.Count)
+        {
+            StepReviewEntry sel = _divergences[_selectedDivIndex];
+            int displayIdx = _selectedDivIndex + 1;
+            _reviewTargetHeader.Text = zh
+                ? $"关键分歧 #{displayIdx}/{_divergences.Count}（历史浏览）"
+                : $"Key Divergence #{displayIdx}/{_divergences.Count}";
+            _reviewLatestLabel.Text = sel.DetailText;
+            _kimiReviewBtn.Text = zh
+                ? $"🔍 Kimi 复盘分歧 #{displayIdx}/{_divergences.Count}"
+                : $"🔍 Kimi Review #{displayIdx}/{_divergences.Count}";
+            _kimiDivBtn.Text = zh ? $"🔍 复盘分歧 #{displayIdx}" : $"🔍 Review #{displayIdx}";
+        }
+        else
+        {
+            _reviewTargetHeader.Text = zh ? "上一步复盘" : "Last Move Review";
+            _reviewLatestLabel.Text = _latestReview != null
+                ? _latestReview.DetailText
+                : (zh ? "出手一步后，此处会立即给出评级与实测 Δ胜率 / Δq10。" : "Make a move to see realized ΔP(Win), ΔV, Δq10, and move grade.");
+            _kimiReviewBtn.Text = zh ? "🔍 Kimi 复盘上步分歧" : "🔍 Kimi Review Divergence";
+            _kimiDivBtn.Text = zh ? "🔍 复盘上步分歧" : "🔍 Review Last Move";
+        }
+
+        if (!hasDivs)
         {
             _reviewHistoryLabel.Text = zh ? "本局暂无明显分歧，发挥稳健。" : "No key divergences recorded in this run.";
         }
         else
         {
             StringBuilder sb = new StringBuilder();
-            int start = Math.Max(0, keyDivergences.Count - 8);
-            for (int i = keyDivergences.Count - 1; i >= start; i--)
+            int start = Math.Max(0, _divergences.Count - 10);
+            if (_selectedDivIndex >= 0 && _selectedDivIndex < start)
             {
-                sb.AppendLine($"• {keyDivergences[i].SummaryLine}");
+                start = _selectedDivIndex;
+            }
+            int end = Math.Min(_divergences.Count, start + 10);
+            for (int i = end - 1; i >= start; i--)
+            {
+                string bullet = i == _selectedDivIndex ? "▸" : "•";
+                sb.AppendLine($"{bullet} #{i + 1} {_divergences[i].SummaryLine}");
             }
             _reviewHistoryLabel.Text = sb.ToString().TrimEnd();
         }
-        FitToViewport();
+    }
+
+    public void SetExportFeedback(string text)
+    {
+        _exportReviewBtn.Text = text;
     }
 
     public void ClearRunReviews()
     {
         bool zh = Labels.Chinese;
+        _latestReview = null;
+        _divergences.Clear();
+        _selectedDivIndex = -1;
         _divergenceCount = 0;
         _tabButtons[1].Text = zh ? "复盘(0)" : "Review(0)";
         _reviewBanner.Visible = false;
         _reviewBanner.Text = "";
         _reviewScorecardLabel.Text = zh ? "本局统计：尚无出手记录" : "Run accuracy: no moves recorded yet";
-        _reviewLatestLabel.Text = zh ? "出手一步后，此处会立即给出评级与实测 Δ胜率 / Δq10。" : "Make a move to see realized ΔP(Win), ΔV, Δq10, and move grade.";
-        _reviewHistoryLabel.Text = zh ? "暂无重大分歧。" : "No major divergences yet.";
+        _exportReviewBtn.Text = zh ? "💾 导出复盘" : "💾 Export";
+        RefreshReviewSelection();
     }
 
     public void SetWaiting()
@@ -409,6 +580,7 @@ public sealed class LearningPanel
         _buildLabel.Text = "";
         _deepBadge.Text = "";
         _kimiStatus.Text = "";
+        RebuildCompareBar(Array.Empty<CompareBranchOption>(), zh);
     }
 
     public void SetKimiBusy(bool deep)
@@ -481,8 +653,10 @@ public sealed class LearningPanel
         _panel.CustomMinimumSize = new Vector2(width, 0);
         _summary.CustomMinimumSize = new Vector2(innerW, 0);
         _reviewBanner.CustomMinimumSize = new Vector2(innerW, 0);
+        _compareBar.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
         _intentLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
         _reviewScorecardLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
+        _reviewTargetHeader.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
         _reviewLatestLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
         _reviewHistoryLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
         _buildLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
@@ -503,7 +677,9 @@ public sealed class LearningPanel
         if (!_positioned)
         {
             _positioned = true;
-            _panel.Position = new Vector2(24, Math.Min(260 * _scale, Math.Max(24, vp.Y - _panel.Size.Y - 24)));
+            _panel.Position = _savedPos.X >= 0 && _savedPos.Y >= 0
+                ? _savedPos
+                : new Vector2(24, Math.Min(260 * _scale, Math.Max(24, vp.Y - _panel.Size.Y - 24)));
         }
         Vector2 p = _panel.Position;
         p.X = Math.Clamp(p.X, 0, Math.Max(0, vp.X - _panel.Size.X));
@@ -560,7 +736,11 @@ public sealed class LearningPanel
                 _dragging = true;
                 _dragOffset = mb.GlobalPosition - _panel.Position;
             }
-            else _dragging = false;
+            else if (_dragging)
+            {
+                _dragging = false;
+                Moved?.Invoke(_panel.Position);
+            }
         }
         else if (e is InputEventMouseMotion mm && _dragging)
         {

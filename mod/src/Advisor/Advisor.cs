@@ -48,6 +48,10 @@ public sealed class AdvisorLoop : IDisposable
     private JsonObject? _explainReply;
     private long _explainSerial = -1;
     private long _explainRequestedSerial = -1;
+    private long _explainSeq;
+    private long _explainTargetDecisionSerial = -1;
+    private bool _explainPending;
+    private int _explainCompareRow = -1;
     private readonly List<string> _prevReviewLabels = new List<string>();
     private string _prevReviewPrompt = "";
     private StepReviewEntry? _latestStepReview;
@@ -177,7 +181,13 @@ public sealed class AdvisorLoop : IDisposable
                 }
             },
             server);
-        _learning = new LearningPanel(root, cfg.HudScale);
+        _learning = new LearningPanel(root, cfg.HudScale, new Vector2(cfg.LearningX, cfg.LearningY));
+        _learning.Moved = p =>
+        {
+            _cfg.LearningX = p.X;
+            _cfg.LearningY = p.Y;
+            _cfg.Save(_configPath);
+        };
         _learning.CloseRequested = () => SetLearningMode(false);
         _learning.OpenSettingsRequested = () => _settings.Toggle();
         _learning.BlindToggleRequested = () =>
@@ -191,9 +201,15 @@ public sealed class AdvisorLoop : IDisposable
             RenderLearning();
             Render();
         };
-        _learning.DeepExplainRequested = () => RequestDeepExplain(force: true);
+        _learning.DeepExplainRequested = () => RequestDeepExplain(force: true, compareRow: _explainCompareRow);
+        _learning.CompareBranchRequested = row =>
+        {
+            _explainCompareRow = row;
+            RequestDeepExplain(force: true, compareRow: row);
+        };
         _learning.KimiRequested = deep => _ = ExplainWithKimi(deep, reviewDivergence: false);
-        _learning.KimiReviewRequested = deep => _ = ExplainWithKimi(deep, reviewDivergence: true);
+        _learning.KimiReviewRequested = (entry, deep) => _ = ExplainWithKimi(deep, reviewDivergence: true, explicitReview: entry);
+        _learning.ExportReviewRequested = ExportRunReview;
         _learning.SetBlindMode(cfg.LearningBlindMode);
         _learning.SetEnabled(cfg.LearningModeEnabled);
         _autoPlay.OnAutoPaused = msg =>
@@ -905,6 +921,9 @@ public sealed class AdvisorLoop : IDisposable
         _explainReply = null;
         _explainSerial = -1;
         _explainRequestedSerial = -1;
+        _explainTargetDecisionSerial = -1;
+        _explainPending = false;
+        _explainCompareRow = -1;
         _prevReviewLabels.Clear();
         _prevReviewPrompt = "";
         _latestStepReview = null;
@@ -1015,6 +1034,8 @@ public sealed class AdvisorLoop : IDisposable
         }
         _contextLine = ContextLine(d, r);
         _reply = null;
+        _explainCompareRow = -1;
+        _explainPending = false;
         Request req = new Request { Serial = ++_serial, Frame = frame };
         req.Header["op"] = "infer";
         req.Header["id"] = _serial;
@@ -1285,6 +1306,8 @@ public sealed class AdvisorLoop : IDisposable
         _reply = reply;
         _explainReply = null;
         _explainSerial = -1;
+        _explainPending = false;
+        _explainCompareRow = -1;
         if (_shownState == ScanState.Ask)
         {
             _askedReply = reply;
@@ -1340,15 +1363,16 @@ public sealed class AdvisorLoop : IDisposable
 
     private void PollExplainReply()
     {
-        JsonObject? ex = _client.TakeExplainReply(out long serial);
-        if (ex == null || serial != _serial)
+        JsonObject? ex = _client.TakeExplainReply(out long reqSeq);
+        if (ex == null || reqSeq != _explainSeq || _explainTargetDecisionSerial != _serial)
         {
             return;
         }
+        _explainPending = false;
         if (ex["ok"]?.GetValue<bool>() != true)
         {
             Log.Warn("explain request failed: " + ((string?)ex["error"] ?? "unknown"));
-            if (_explainRequestedSerial == serial)
+            if (_explainRequestedSerial == _serial)
             {
                 _explainRequestedSerial = -1;
             }
@@ -1357,12 +1381,12 @@ public sealed class AdvisorLoop : IDisposable
             return;
         }
         _explainReply = ex;
-        _explainSerial = serial;
+        _explainSerial = _serial;
         _learningRenderedSerial = -1;
         RenderLearning();
     }
 
-    private void RequestDeepExplain(bool force)
+    private void RequestDeepExplain(bool force, int compareRow = -1)
     {
         if (!_client.Connected || _shownState != ScanState.Ask || _shownSerial != _serial || _reply == null)
         {
@@ -1376,15 +1400,19 @@ public sealed class AdvisorLoop : IDisposable
         {
             return;
         }
+        long reqSeq = ++_explainSeq;
         _explainRequestedSerial = _serial;
+        _explainTargetDecisionSerial = _serial;
+        _explainPending = true;
         Request req = new Request
         {
-            Serial = _serial,
+            Serial = reqSeq,
             Header = new JsonObject
             {
                 ["op"] = "explain",
                 ["id"] = _serial,
                 ["game"] = _session + "-" + _lastEpisode,
+                ["compare_row"] = compareRow,
             },
         };
         _client.PostExplain(req);
@@ -1714,7 +1742,7 @@ public sealed class AdvisorLoop : IDisposable
             return;
         }
         JsonObject? ex = _explainSerial == _serial ? _explainReply : null;
-        bool deepPending = ex == null && _explainRequestedSerial == _serial;
+        bool deepPending = _explainPending && _explainTargetDecisionSerial == _serial;
         LearningExplanation explanation = LearningCoach.Create(_shownDecision, _shownLabels, reply, ex);
         _learningPrompt = explanation.Prompt;
         if (_learningKimiPromptSerial != _serial)
@@ -1732,14 +1760,53 @@ public sealed class AdvisorLoop : IDisposable
         _learningRenderedSerial = _serial;
     }
 
-    private async Task ExplainWithKimi(bool? deepOverride, bool reviewDivergence)
+    private void ExportRunReview()
+    {
+        bool zh = Labels.Chinese;
+        RunReviewStats stats = new RunReviewStats(
+            _runReviewedSteps,
+            _runTopMatches,
+            _runBookLines,
+            _runKeyDivergences.Count,
+            _runBlunders,
+            _runDetDeltaPwin);
+        string runChar = CurrentRunCharacterId();
+        string runTag = string.IsNullOrEmpty(runChar)
+            ? $"{_session}-ep{_lastEpisode}"
+            : $"{runChar}-{_session}-ep{_lastEpisode}";
+        string md = LearningCoach.BuildRunReviewMarkdown(stats, _runKeyDivergences, runTag, zh);
+        try
+        {
+            string outPath = Path.Combine(Log.Dir, $"review-{runTag}.md");
+            File.WriteAllText(outPath, md);
+            try { DisplayServer.ClipboardSet(md); } catch { }
+            Log.Info("exported run review -> " + outPath);
+            _learning.SetExportFeedback(zh ? "✓ 已导出+复制" : "✓ Saved+Copied");
+        }
+        catch (Exception e)
+        {
+            Log.Warn("export run review failed: " + e.Message);
+            try
+            {
+                DisplayServer.ClipboardSet(md);
+                _learning.SetExportFeedback(zh ? "✓ 已复制" : "✓ Copied");
+            }
+            catch
+            {
+                _learning.SetExportFeedback(zh ? "导出失败" : "Export failed");
+            }
+        }
+    }
+
+    private async Task ExplainWithKimi(bool? deepOverride, bool reviewDivergence, StepReviewEntry? explicitReview = null)
     {
         string prompt;
         if (reviewDivergence)
         {
-            StepReviewEntry? target = (_latestStepReview != null && !_latestStepReview.Agreed)
-                ? _latestStepReview
-                : (_runKeyDivergences.Count > 0 ? _runKeyDivergences[^1] : _latestStepReview);
+            StepReviewEntry? target = explicitReview
+                ?? ((_latestStepReview != null && !_latestStepReview.Agreed)
+                    ? _latestStepReview
+                    : (_runKeyDivergences.Count > 0 ? _runKeyDivergences[^1] : _latestStepReview));
             if (target == null)
             {
                 _learning.SetKimiError(Labels.Chinese ? "尚无上一步复盘记录：请先执行一步决策后再复盘。" : "No previous move recorded yet.");

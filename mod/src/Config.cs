@@ -36,6 +36,8 @@ public sealed class Config
     [JsonPropertyName("learning_mode_enabled")] public bool LearningModeEnabled { get; set; } = false;
     [JsonPropertyName("learning_blind_mode")] public bool LearningBlindMode { get; set; } = false;
     [JsonPropertyName("learning_auto_explain")] public bool LearningAutoExplain { get; set; } = true;
+    [JsonPropertyName("learning_x")] public float LearningX { get; set; } = -1;
+    [JsonPropertyName("learning_y")] public float LearningY { get; set; } = -1;
     [JsonPropertyName("kimi_base_url")] public string KimiBaseUrl { get; set; } = "";
     [JsonPropertyName("kimi_api_key")] public string KimiApiKey { get; set; } = "";
     [JsonPropertyName("kimi_model")] public string KimiModel { get; set; } = "kimi-k3";
