@@ -18,16 +18,56 @@ namespace SpireAdvisor.Learning;
 
 public readonly struct LearningExplanation
 {
+    public readonly string CompactHeadline;
     public readonly string Intent;
-    public readonly string Lesson;
+    public readonly string Build;
     public readonly string Prompt;
+    public readonly bool HasDeepExplain;
+    public readonly double ExplainMs;
 
-    public LearningExplanation(string intent, string lesson, string prompt)
+    public LearningExplanation(
+        string compactHeadline,
+        string intent,
+        string build,
+        string prompt,
+        bool hasDeepExplain,
+        double explainMs)
     {
+        CompactHeadline = compactHeadline;
         Intent = intent;
-        Lesson = lesson;
+        Build = build;
         Prompt = prompt;
+        HasDeepExplain = hasDeepExplain;
+        ExplainMs = explainMs;
     }
+}
+
+public sealed class StepReviewEntry
+{
+    public int Floor;
+    public int Turn;
+    public string KindLabel = "";
+    public string Grade = "top";
+    public string GradeBadge = "";
+    public bool Agreed;
+    public bool IsKeyDivergence;
+    public bool Stochastic;
+    public string HumanLabel = "";
+    public string TopLabel = "";
+    public int HumanRank;
+    public double HumanProb;
+    public double TopProb;
+    public double HumanDeltaLogit;
+    public double PrevPwin;
+    public double CurPwin;
+    public double DeltaPwin;
+    public double DeltaValue;
+    public double DeltaQ10;
+    public double DeltaCollapse;
+    public double? DeltaHpPred;
+    public string SummaryLine = "";
+    public string DetailText = "";
+    public string DecisionPrompt = "";
 }
 
 public static class LearningCoach
@@ -88,7 +128,11 @@ public static class LearningCoach
             new[] { "ARSENAL", "PILLAR_OF_CREATION", "SUPERMASSIVE" }),
     };
 
-    public static LearningExplanation Create(Decision d, IReadOnlyList<string> labels, JsonObject reply)
+    public static LearningExplanation Create(
+        Decision d,
+        IReadOnlyList<string> labels,
+        JsonObject reply,
+        JsonObject? explainReply = null)
     {
         bool zh = Labels.Chinese;
         JsonArray actions = reply["actions"] as JsonArray ?? new JsonArray();
@@ -100,210 +144,540 @@ public static class LearningCoach
         string secondLabel = secondRow >= 0 ? LabelFor(secondRow, labels, "?") : "";
         double topProb = ReadDouble(actions.FirstOrDefault()?["prob"]);
         double secondProb = actions.Count > 1 ? ReadDouble(actions[1]?["prob"]) : 0;
-        PolicyAnalysis policy = PolicyAnalysis.Create(d, labels, reply);
-        LegalAction? comparison = policy.Alternative ?? second;
-        string comparisonLabel = policy.Alternative != null ? policy.AlternativeLabel : secondLabel;
 
-        StringBuilder intent = new StringBuilder();
-        intent.Append(zh ? "首选 " : "Top: ").Append(topLabel).Append(' ').Append((topProb * 100).ToString("0.0")).Append('%');
+        PolicyAnalysis policy = PolicyAnalysis.Create(d, labels, reply);
+        JsonObject? facts = reply["tactical_facts"] as JsonObject;
+        bool hasDeep = explainReply != null && explainReply["ok"]?.GetValue<bool>() == true;
+        double explainMs = hasDeep ? ReadDouble(explainReply!["explain_ms"]) : 0.0;
+
+        // ---- 1. Compact 1-line headline (shown in collapsed Learning bar) ----
+        StringBuilder compact = new StringBuilder();
+        compact.Append(zh ? "首选 " : "Top ").Append(topLabel).Append($" {topProb * 100:0}%");
         if (second != null)
         {
-            intent.Append(zh ? "｜次选 " : " | Next: ").Append(secondLabel).Append(' ').Append((secondProb * 100).ToString("0.0")).Append('%');
+            compact.Append(zh ? "｜次 " : " | #2 ").Append(secondLabel).Append($" {secondProb * 100:0}%");
+        }
+        compact.Append('\n');
+        string? synthHead = hasDeep
+            ? (explainReply!["synthesis"] as JsonObject)?[zh ? "headline_zh" : "headline_en"]?.GetValue<string>()
+            : null;
+        if (!string.IsNullOrWhiteSpace(synthHead))
+        {
+            compact.Append(synthHead);
+        }
+        else
+        {
+            compact.Append(zh ? $"【{policy.ConvictionTag}】" : $"[{policy.ConvictionTag}]");
+            if (!string.IsNullOrEmpty(policy.RiskTag))
+            {
+                compact.Append(zh ? $"｜{policy.RiskTag} {policy.Sparkline}" : $" | {policy.RiskTag} {policy.Sparkline}");
+            }
+            double? pwinC = ReadNullableDouble(reply["pwin"]);
+            if (pwinC.HasValue)
+            {
+                compact.Append(zh ? $"｜胜率 {pwinC.Value * 100:0.1}%" : $" | PWin {pwinC.Value * 100:0.1}%");
+            }
+        }
+
+        // ---- 2. High-Level Intent & Probability Distributions (Tab 1) ----
+        StringBuilder intent = new StringBuilder();
+        intent.Append(zh ? "首选 " : "Top: ").Append(topLabel).Append($" ({topProb * 100:0.1}%)");
+        if (second != null)
+        {
+            intent.Append(zh ? "  vs  次选 " : "  vs  #2 ").Append(secondLabel).Append($" ({secondProb * 100:0.1}%)");
         }
         intent.AppendLine();
         if (!string.IsNullOrEmpty(policy.Summary)) intent.AppendLine(policy.Summary);
-        intent.AppendLine(Reason(d, top));
-        if (comparison != null)
-        {
-            intent.Append(zh ? "与其他分支的分歧：" : "Versus the alternative branch: ").AppendLine(Compare(d, top, comparison, topLabel, comparisonLabel));
-        }
+        if (!string.IsNullOrEmpty(policy.ValueDistSummary)) intent.AppendLine(policy.ValueDistSummary);
+
         double? pwin = ReadNullableDouble(reply["pwin"]);
         double? hp = ReadNullableDouble(reply["hp_pred"]);
         double? value = ReadNullableDouble(reply["value"]);
         double? floors = ReadNullableDouble(reply["floors_pred"]);
         if (pwin.HasValue || hp.HasValue || value.HasValue || floors.HasValue)
         {
-            intent.Append(zh ? "模型读数：" : "Model: ");
-            if (pwin.HasValue) intent.Append(zh ? $"胜率 {pwin.Value * 100:0.0}%" : $"P(win) {pwin.Value * 100:0.0}%");
-            if (value.HasValue) intent.Append($"，V {value.Value:0.000}");
-            if (hp.HasValue) intent.Append(zh ? $"，预计战后生命 {hp.Value * 100:0}%" : $", post-combat HP {hp.Value * 100:0}%");
-            if (floors.HasValue) intent.Append(zh ? $"，预计剩余 {floors.Value:0.0} 层" : $", floors left {floors.Value:0.0}");
+            var mParts = new List<string>();
+            if (pwin.HasValue) mParts.Add(zh ? $"胜率 {pwin.Value * 100:0.1}%" : $"PWin {pwin.Value * 100:0.1}%");
+            if (value.HasValue) mParts.Add($"V {value.Value:+0.000;-0.000;0.000}");
+            if (hp.HasValue) mParts.Add(zh ? $"预计战后HP {hp.Value * 100:0}%" : $"Post-HP {hp.Value * 100:0}%");
+            if (floors.HasValue) mParts.Add(zh ? $"余 {floors.Value:0.1} 层" : $"{floors.Value:0.1} fl left");
+            intent.AppendLine((zh ? "标量估值：" : "Scalars: ") + string.Join(" · ", mParts));
+        }
+
+        // Real Batched Counterfactual Table (Macro screens)
+        string cfBlock = FormatCounterfactuals(explainReply, labels, zh);
+        if (cfBlock.Length > 0)
+        {
             intent.AppendLine();
+            intent.AppendLine(cfBlock);
         }
 
-        string lesson = ArchetypeLesson(d.Episode?.Run, top, second);
-        string prompt = BuildPrompt(d, labels, reply, lesson) + "\nPolicy role distribution:\n" + policy.Prompt;
-        return new LearningExplanation(intent.ToString(), lesson, prompt);
+        // Real Batched Causal Ablation Drivers + Last-Layer Attention
+        string causalBlock = FormatCausalAndAttention(explainReply, labels, zh);
+        if (causalBlock.Length > 0)
+        {
+            intent.AppendLine();
+            intent.AppendLine(causalBlock);
+        }
+
+        // Ground-Truth OBS Tactical & Route Facts (TURN / FOE / FORECAST / PileForecast / ROUTE / REST)
+        string factsBlock = FormatTacticalFacts(d, facts, labels, top, zh);
+        if (factsBlock.Length > 0)
+        {
+            intent.AppendLine();
+            intent.AppendLine(factsBlock);
+        }
+
+        // ---- 3. Build, Deck Curve, Brick Odds & Archetype Diagnostics (Tab 3) ----
+        string build = BuildDiagnostics(d.Episode?.Run, d, facts, top, second, labels, zh);
+
+        // ---- 4. Ultra-Grounded LLM Prompt (Zero Hallucination) ----
+        string prompt = BuildPrompt(d, labels, reply, explainReply, policy, facts, build);
+        return new LearningExplanation(compact.ToString(), intent.ToString().TrimEnd(), build.TrimEnd(), prompt, hasDeep, explainMs);
     }
 
-    private static string Reason(Decision d, LegalAction? action)
+    public static StepReviewEntry? CreateStepReview(
+        JsonObject? stepRev,
+        IReadOnlyList<string> prevLabels,
+        string prevDecisionPrompt)
+    {
+        if (stepRev == null) return null;
+        bool zh = Labels.Chinese;
+        int prevAct = ReadInt(stepRev["prev_action"], -1);
+        int prevTop = ReadInt(stepRev["prev_top_row"], -1);
+        if (prevAct < 0 || prevTop < 0) return null;
+
+        string grade = stepRev["grade"]?.GetValue<string>() ?? "book";
+        bool agreed = stepRev["agreed"]?.GetValue<bool>() == true;
+        bool isKey = stepRev["is_key_divergence"]?.GetValue<bool>() == true;
+        bool stoch = stepRev["stochastic_transition"]?.GetValue<bool>() == true;
+        int floor = ReadInt(stepRev["prev_floor"], 0);
+        int turn = ReadInt(stepRev["prev_turn"], 0);
+        int rank = ReadInt(stepRev["human_rank"], 1);
+        double hProb = ReadDouble(stepRev["human_prob"]);
+        double tProb = ReadDouble(stepRev["top_prob"]);
+        double hDz = ReadDouble(stepRev["human_delta_logit"]);
+        double prevPw = ReadDouble(stepRev["prev_pwin"]);
+        double curPw = ReadDouble(stepRev["cur_pwin"]);
+        double dPw = ReadDouble(stepRev["delta_pwin"]);
+        double dVal = ReadDouble(stepRev["delta_value"]);
+        double dQ10 = ReadDouble(stepRev["delta_q10"]);
+        double dCol = ReadDouble(stepRev["delta_p_collapse"]);
+        double? dHp = ReadNullableDouble(stepRev["delta_hp_pred"]);
+        string kindRaw = stepRev["prev_kind"]?.GetValue<string>() ?? "";
+
+        string hLabel = LabelFor(prevAct, prevLabels, $"#{prevAct}");
+        string tLabel = LabelFor(prevTop, prevLabels, $"#{prevTop}");
+        string badge = grade switch
+        {
+            "top" => zh ? "★ 顶级一致" : "★ Top Match",
+            "book" => zh ? "◎ 等价分支" : "◎ Book Line",
+            "inaccuracy" => zh ? "△ 轻微次优" : "△ Inaccuracy",
+            "mistake" => zh ? "▲ 明显分歧" : "▲ Mistake",
+            "blunder" => zh ? "⚠ 重大失误" : "⚠ Blunder",
+            _ => grade,
+        };
+
+        string where = turn > 0
+            ? (zh ? $"F{floor} T{turn}" : $"F{floor} T{turn}")
+            : $"F{floor} {kindRaw}";
+        string stochTag = stoch ? (zh ? "（含抽牌/随机过渡）" : " (stochastic)") : (zh ? "（确定性过渡）" : " (deterministic)");
+
+        string summaryLine = agreed
+            ? (zh ? $"{badge}｜{where}【{hLabel}】({hProb * 100:0}%) 胜率 {dPw * 100:+0.1;-0.1;0.0}%"
+                  : $"{badge} | {where} [{hLabel}] ({hProb * 100:0}%) PWin {dPw * 100:+0.1;-0.1;0.0}%")
+            : (zh ? $"{badge}｜{where} 选【{hLabel}】(#{rank},{hProb * 100:0}%) vs 首选【{tLabel}】({tProb * 100:0}%)｜胜率 {dPw * 100:+0.1;-0.1;0.0}%"
+                  : $"{badge} | {where} chose [{hLabel}] (#{rank},{hProb * 100:0}%) vs Top [{tLabel}] ({tProb * 100:0}%) | PWin {dPw * 100:+0.1;-0.1;0.0}%");
+
+        StringBuilder detail = new StringBuilder();
+        detail.AppendLine($"{badge} · {where} {stochTag}");
+        detail.AppendLine(zh
+            ? $"你的选择：【{hLabel}】（策略第 #{rank}，概率 {hProb * 100:0.1}%，Δlogit {hDz:+0.00;-0.00;0.00}）"
+            : $"Your move: [{hLabel}] (rank #{rank}, prob {hProb * 100:0.1}%, Δlogit {hDz:+0.00;-0.00;0.00})");
+        if (!agreed)
+        {
+            detail.AppendLine(zh
+                ? $"模型首选：【{tLabel}】（概率 {tProb * 100:0.1}%）"
+                : $"AI Top-1:  [{tLabel}] (prob {tProb * 100:0.1}%)");
+        }
+        detail.Append(zh
+            ? $"实测估值变化：胜率 {prevPw * 100:0.1}% → {curPw * 100:0.1}% ({dPw * 100:+0.1;-0.1;0.0}%)｜V {dVal:+0.000;-0.000;0.000}｜下限q10 {dQ10:+0.00;-0.00;0.00}"
+            : $"Realized shift: PWin {prevPw * 100:0.1}% -> {curPw * 100:0.1}% ({dPw * 100:+0.1;-0.1;0.0}%) | V {dVal:+0.000;-0.000;0.000} | q10 {dQ10:+0.00;-0.00;0.00}");
+        if (Math.Abs(dCol) >= 0.01)
+        {
+            detail.Append(zh ? $"｜崩盘尾 {dCol * 100:+0.1;-0.1;0.0}%" : $" | collapse {dCol * 100:+0.1;-0.1;0.0}%");
+        }
+        if (dHp.HasValue)
+        {
+            detail.Append(zh ? $"｜预计战后HP {dHp.Value * 100:+0.0;-0.0;0.0}%" : $" | post-HP {dHp.Value * 100:+0.0;-0.0;0.0}%");
+        }
+
+        return new StepReviewEntry
+        {
+            Floor = floor,
+            Turn = turn,
+            KindLabel = kindRaw,
+            Grade = grade,
+            GradeBadge = badge,
+            Agreed = agreed,
+            IsKeyDivergence = isKey,
+            Stochastic = stoch,
+            HumanLabel = hLabel,
+            TopLabel = tLabel,
+            HumanRank = rank,
+            HumanProb = hProb,
+            TopProb = tProb,
+            HumanDeltaLogit = hDz,
+            PrevPwin = prevPw,
+            CurPwin = curPw,
+            DeltaPwin = dPw,
+            DeltaValue = dVal,
+            DeltaQ10 = dQ10,
+            DeltaCollapse = dCol,
+            DeltaHpPred = dHp,
+            SummaryLine = summaryLine,
+            DetailText = detail.ToString(),
+            DecisionPrompt = prevDecisionPrompt,
+        };
+    }
+
+    public static string BuildDivergencePrompt(StepReviewEntry review)
     {
         bool zh = Labels.Chinese;
-        if (action == null) return zh ? "等待模型返回当前合法动作。" : "Waiting for legal actions.";
-        LegalAction a = action.Value;
-        RunState? run = d.Episode?.Run;
-        Player? player = run?.Players.FirstOrDefault();
-        if (d.Context is CombatContext cc && run != null)
+        StringBuilder sb = new StringBuilder();
+        sb.AppendLine(zh
+            ? "【复盘模式：请重点复盘下面这次玩家与 SpireNet 模型的分歧】"
+            : "[POST-MOVE REVIEW: Analyze this divergence between the player and SpireNet]");
+        sb.AppendLine(review.DetailText);
+        sb.AppendLine(zh
+            ? $"请直接回答：1) 玩家选择【{review.HumanLabel}】相比模型首选【{review.TopLabel}】的核心漏洞或隐含代价是什么（为什么 Δlogit={review.HumanDeltaLogit:0.00}、胜率变化 {review.DeltaPwin * 100:+0.1;-0.1;0.0}%）？2) 什么局面下玩家的选择反而是对的？3) 提炼一条高阶玩家可直接记住的通用判据。"
+            : $"Answer directly: 1) What concrete flaw or hidden cost separates [{review.HumanLabel}] from [{review.TopLabel}]? 2) Under what condition would the player's line be superior? 3) Give one reusable grandmaster heuristic.");
+        if (!string.IsNullOrEmpty(review.DecisionPrompt))
         {
-            return CombatReason(cc, run, a);
+            sb.AppendLine();
+            sb.AppendLine("=== Original Decision State & Distributions ===");
+            sb.AppendLine(review.DecisionPrompt);
         }
-        switch (a.Verb)
+        return sb.ToString();
+    }
+
+    private static string FormatCounterfactuals(JsonObject? explainReply, IReadOnlyList<string> labels, bool zh)
+    {
+        if (explainReply?["counterfactuals"] is not JsonArray cfs || cfs.Count < 2) return "";
+        StringBuilder sb = new StringBuilder();
+        sb.AppendLine(zh ? "▸ 反事实净值对比（单批前向精算各选项后效）：" : "▸ Counterfactual Post-Choice EV (batched forward):");
+        foreach (JsonNode? n in cfs.Take(5))
         {
-            case Verb.Travel:
+            if (n is not JsonObject c) continue;
+            int row = ReadInt(c["row"], -1);
+            string kind = c["kind"]?.GetValue<string>() ?? "";
+            // Use exact C# localized label when 1-to-1 with an action row (except rest_smith where multiple cards share the Smith row)
+            string name = (row >= 0 && row < labels.Count && kind != "rest_smith")
+                ? labels[row]
+                : (c["name"]?.GetValue<string>() ?? "?");
+            double pol = ReadDouble(c["policy_prob"]);
+            double cfPw = ReadDouble(c["cf_pwin"]);
+            double dPw = ReadDouble(c["delta_pwin_vs_base"]);
+            double dQ10 = ReadDouble(c["delta_q10_vs_base"]);
+            double cfFl = ReadDouble(c["cf_floors"]);
+            bool isBase = c["is_baseline"]?.GetValue<bool>() == true;
+            double? eff100g = ReadNullableDouble(c["pwin_per_100g"]);
+            string gStr = eff100g.HasValue ? $" ({eff100g.Value:+0.1;-0.1;0.0}%/100G)" : "";
+            if (zh)
             {
-                int hp = player?.Creature.CurrentHp ?? 0;
-                int maxHp = Math.Max(1, player?.Creature.MaxHp ?? 1);
-                int gold = player?.Gold ?? 0;
-                MapPointType type = a.Source.MapPoint.PointType;
-                return type switch
+                string delta = isBase ? "基准" : $"胜率 {dPw * 100:+0.1;-0.1;0.0}% · 下限q10 {dQ10:+0.00;-0.00;0.00}{gStr}";
+                sb.AppendLine($"  • {name} (策略{pol * 100:0}%) → {cfPw * 100:0.1}% [{delta}] · 余{cfFl:0.1}层");
+            }
+            else
+            {
+                double cfQ10 = ReadDouble(c["cf_q10"]);
+                string delta = isBase ? "base" : $"ΔPWin {dPw * 100:+0.1;-0.1;0.0}%, q10={cfQ10:+0.00;-0.00;0.00} (Δq10 {dQ10:+0.00;-0.00;0.00}){gStr}";
+                sb.AppendLine($"  • {name} (pol {pol * 100:0.1}%) -> CF_PWin {cfPw * 100:0.1}% [{delta}] · {cfFl:0.1} fl");
+            }
+        }
+        return sb.ToString().TrimEnd();
+    }
+
+    private static string FormatCausalAndAttention(JsonObject? explainReply, IReadOnlyList<string> labels, bool zh)
+    {
+        if (explainReply == null) return "";
+        StringBuilder sb = new StringBuilder();
+        int topRow = ReadInt(explainReply["top_row"], -1);
+        int altRow = ReadInt(explainReply["alt_row"], -1);
+        string pairTag = (topRow >= 0 && altRow >= 0 && topRow < labels.Count && altRow < labels.Count)
+            ? (zh ? $"（{labels[topRow]} vs {labels[altRow]}）" : $" ({labels[topRow]} vs {labels[altRow]})")
+            : "";
+
+        if (explainReply["causal_drivers"] is JsonArray drivers && drivers.Count > 0)
+        {
+            var sig = new List<JsonObject>();
+            foreach (JsonNode? n in drivers)
+            {
+                if (n is not JsonObject d) continue;
+                double dm = ReadDouble(d["delta_margin"]);
+                bool fl = d["flipped"]?.GetValue<bool>() == true;
+                if (fl || Math.Abs(dm) >= 0.10) sig.Add(d);
+            }
+            if (sig.Count > 0)
+            {
+                sb.AppendLine(zh ? $"▸ 因果屏蔽归因{pairTag}：" : $"▸ Causal Ablation{pairTag} (how removing each factor shifts Top1-vs-Alt logit margin):");
+                foreach (JsonObject d in sig.Take(4))
                 {
-                    MapPointType.Elite => zh ? $"当前 {hp}/{maxHp} HP、{gold} 金。首选精英是在用这段生命和药水预算换遗物带来的后续上限；若下一场启动慢，应改走次选的低风险节点，而不是硬吃精英。" : $"At {hp}/{maxHp} HP and {gold} gold, the elite trades current resources for relic scaling. Take the safer alternative if your setup is too slow.",
-                    MapPointType.RestSite => zh ? $"当前 {hp}/{maxHp} HP。火堆的价值取决于下一战：血量决定能否继续选精英，锻造则应围绕牌组核心，而不是随手升级一张过渡牌。" : $"At {hp}/{maxHp} HP, rest preserves elite routing while smithing should target a build-defining card, not a temporary one.",
-                    MapPointType.Shop => zh ? $"当前 {gold} 金。进商店要先确定缺的是引擎组件、删牌还是关键遗物；买不起关键件时，保留金币给后续商店比买过渡牌更重要。" : $"With {gold} gold, shop only for a real engine piece, removal, or a key relic; otherwise preserve gold for a later shop.",
-                    MapPointType.Monster => zh ? $"当前 {hp}/{maxHp} HP。普通战提供补组件和药水的机会，但真正的比较是它会不会消耗下一场精英所需的启动资源。" : $"At {hp}/{maxHp} HP, this fight adds pieces and potions, but only if it does not spend the setup resources needed for the next elite.",
-                    _ => zh ? "比较后续节点的顺序：恢复能否放在高战损之后，商店能否赶在核心组件成型前，精英是否处于药水与启动条件都允许的窗口。" : "Sequence recovery after likely HP loss, shops before build completion, and elites only with sufficient potions and setup.",
-                };
+                    string group = d["group"]?.GetValue<string>() ?? "";
+                    string lbl = zh ? (d["label_zh"]?.GetValue<string>() ?? "?") : (d["label_en"]?.GetValue<string>() ?? "?");
+                    double dm = ReadDouble(d["delta_margin"]);
+                    bool fl = d["flipped"]?.GetValue<bool>() == true;
+                    double dpw = ReadDouble(d["delta_pwin"]);
+                    if (zh)
+                    {
+                        string role = DescribeCausalZh(group, dm, fl);
+                        sb.AppendLine($"  • {lbl}：{role} (Δz {dm:+0.00;-0.00;0.00}, 屏蔽后Δ胜率 {dpw * 100:+0.1;-0.1;0.0}%)");
+                    }
+                    else
+                    {
+                        string role = DescribeCausalEn(group, dm, fl);
+                        sb.AppendLine($"  • {lbl}: {role} (Δmargin={dm:+0.00;-0.00;0.00}, ΔPWin={dpw * 100:+0.1;-0.1;0.0}%)");
+                    }
+                }
             }
-            case Verb.PickOfferCard:
-            case Verb.SelectCard:
-            {
-                CardModel card = a.Source.Card;
-                string relation = CardBuildRelation(run, card);
-                return zh ? $"候选牌【{Labels.Card(card)}】：{relation}" : $"[{Labels.Card(card)}]: {relation}";
-            }
-            case Verb.Skip:
-            case Verb.Cancel:
-            {
-                string offers = string.Join("、", d.Actions.Where(x => x.Verb is Verb.PickOfferCard or Verb.SelectCard).Take(3).Select(x => Labels.Card(x.Source.Card)));
-                return zh ? $"跳过的是【{offers}】。这不是‘卡组越薄越好’，而是在保护核心回合的装配率；只有这些牌会稀释主轴或增加启动负担时，跳过才成立。" : $"Skipping [{offers}] protects engine assembly only if these cards dilute the main package or slow its setup.";
-            }
-            case Verb.ChooseOption when d.Kind == DecisionKind.Rest:
-            {
-                int hp = player?.Creature.CurrentHp ?? 0;
-                int maxHp = Math.Max(1, player?.Creature.MaxHp ?? 1);
-                string core = CoreCards(run, 2);
-                return hp * 2 < maxHp
-                    ? (zh ? $"当前仅 {hp}/{maxHp} HP。恢复的意义是保留下一段精英与火堆的选择权；若硬撑去升级【{core}】，下一场可能先失去整局。" : $"At {hp}/{maxHp} HP, healing preserves route options; upgrading [{core}] risks the run before it pays off.")
-                    : (zh ? $"当前 {hp}/{maxHp} HP，仍有承受下一场启动战损的空间。优先升级【{core}】这类会影响之后所有战斗的组件，而不是为假设中的风险提前治疗。" : $"At {hp}/{maxHp} HP, upgrading [{core}] has repeated value while healing only addresses a hypothetical risk.");
-            }
-            case Verb.ChooseOption when d.Kind == DecisionKind.Shop:
-            {
-                var entry = a.Source.ShopEntry;
-                int gold = player?.Gold ?? 0;
-                return zh ? $"购买后约剩 {Math.Max(0, gold - entry.Cost)} 金。关键是这件商品能否立即改变构筑方向或后续节点，而不是剩余金币本身；若只是过渡提升，应留给下一次商店。" : $"About {Math.Max(0, gold - entry.Cost)} gold remains. Buy only if this changes the build or later routing, not merely to spend gold.";
-            }
-            case Verb.EndTurn:
-                return zh ? "此时结束回合应理解为保留下一轮的牌序与资源，而不是因为‘没牌可打’。对照剩余手牌与费用，确认跳过的动作确实没有更好的后续分支。" : "Ending now preserves next-turn resources; compare the remaining hand and energy to ensure no stronger follow-up line is skipped.";
-            default:
-                return zh ? $"【{Labels.Of(d, d.Actions.IndexOf(a))}】的取舍要落到当前资源与下一节点：它若不能改变后续线路、引擎组件或风险窗口，就没有额外学习价值。" : "Evaluate this option by the follow-up line, engine pieces, and risk window it creates.";
         }
+
+        if (explainReply["attention_top"] is JsonArray attn && attn.Count > 0)
+        {
+            var parts = new List<string>();
+            foreach (JsonNode? n in attn.Take(4))
+            {
+                if (n is not JsonObject a) continue;
+                parts.Add($"{a["kind"]?.GetValue<string>()}:{a["name"]?.GetValue<string>()}({ReadDouble(a["weight"]) * 100:0}%)");
+            }
+            if (parts.Count > 0)
+            {
+                sb.AppendLine((zh ? "▸ 末层注意力焦点：" : "▸ Last-layer attention: ") + string.Join(" · ", parts));
+            }
+        }
+        return sb.ToString().TrimEnd();
     }
 
-    private static string CombatReason(CombatContext cc, RunState run, LegalAction a)
+    private static string DescribeCausalZh(string group, double dm, bool flipped)
     {
-        bool zh = Labels.Chinese;
+        if (flipped)
+        {
+            return group switch
+            {
+                "hp_budget" => "【满血即翻转选次选】主要由当前低血量生存压力驱动",
+                "deck_core" => "【去核心牌即翻转选次选】强依赖现有流派组件协同",
+                _ => "【屏蔽即翻转选次选】决定首选胜出的核心依据",
+            };
+        }
+        if (dm > 0)
+        {
+            return group switch
+            {
+                "hp_budget" => $"低血线支撑首选（满血时首选优势缩小 {dm:0.2}）",
+                "deck_core" => $"现有牌组协同支撑首选（去核心牌后优势缩小 {dm:0.2}）",
+                _ => $"支撑首选（屏蔽后优势缩小 {dm:0.2}）",
+            };
+        }
+        return group switch
+        {
+            "hp_budget" => $"低血线其实拉向次选（满血时首选优势再扩 {-dm:0.2}，但首选硬顶血线压力仍胜出）",
+            "deck_core" => $"偏泛用/独立价值（去现有核心牌后首选优势反扩 {-dm:0.2}，并非依赖现有流派）",
+            _ => $"拉向次选（屏蔽后首选优势反扩 {-dm:0.2}，但被首选硬压过）",
+        };
+    }
+
+    private static string DescribeCausalEn(string group, double dm, bool flipped)
+    {
+        if (flipped)
+        {
+            return group switch
+            {
+                "hp_budget" => "[AT FULL HP, FLIPS TO ALT] driven by current low-HP survival pressure",
+                "deck_core" => "[WITHOUT DECK CORE, FLIPS TO ALT] synergy-driven by existing non-basic deck cards",
+                _ => "[REMOVING THIS FLIPS TOP1 TO ALT] decisive driver supporting Top1",
+            };
+        }
+        if (dm > 0)
+        {
+            return group switch
+            {
+                "hp_budget" => $"low-HP pressure supports Top1 (at full HP, Top1 margin shrinks by {dm:0.2})",
+                "deck_core" => $"existing deck synergy supports Top1 (removing non-basic deck shrinks Top1 margin by {dm:0.2})",
+                _ => $"supports Top1 (removing this shrinks Top1 margin by {dm:0.2})",
+            };
+        }
+        return group switch
+        {
+            "hp_budget" => $"low HP actually pulls toward Alt (at full HP, Top1 lead widens by +{-dm:0.2}; Top1 wins despite low HP)",
+            "deck_core" => $"standalone value, NOT deck synergy (removing non-basic deck cards WIDENS Top1 lead by +{-dm:0.2}; existing deck actually pulled toward Alt)",
+            _ => $"pulls toward Alt (removing this WIDENS Top1 lead by +{-dm:0.2}; Top1 overcomes this factor)",
+        };
+    }
+
+    private static string FormatTacticalFacts(Decision d, JsonObject? facts, IReadOnlyList<string> labels, LegalAction? top, bool zh)
+    {
+        StringBuilder sb = new StringBuilder();
+        if (facts?["combat"] is JsonObject combat)
+        {
+            int inc = ReadInt(combat["incoming"], 0);
+            int hpNow = ReadInt(combat["hp_loss_now"], 0);
+            int blkMax = ReadInt(combat["block_reachable"], 0);
+            int hpMin = ReadInt(combat["hp_loss_min"], 0);
+            bool lethalNow = combat["lethal_now"]?.GetValue<bool>() == true;
+            bool lethalUnav = combat["lethal_unavoidable"]?.GetValue<bool>() == true;
+
+            var flags = new List<string>();
+            if (lethalUnav) flags.Add(zh ? "仅靠手牌无法防死" : "Unblockable lethal w/ hand");
+            else if (lethalNow) flags.Add(zh ? "不防即死" : "Lethal if unblocked");
+
+            if (combat["foes"] is JsonArray foes)
+            {
+                var kills = new List<string>();
+                foreach (JsonNode? n in foes)
+                {
+                    if (n is JsonObject f && f["killable"]?.GetValue<bool>() == true)
+                    {
+                        kills.Add(f["name"]?.GetValue<string>() ?? "?");
+                    }
+                }
+                if (kills.Count > 0) flags.Add((zh ? "本轮可斩:" : "Killable: ") + string.Join("/", kills));
+            }
+            if (combat["potions"] is JsonArray pots)
+            {
+                var pSaves = new List<string>();
+                foreach (JsonNode? n in pots)
+                {
+                    if (n is JsonObject p && (p["saves_lethal"]?.GetValue<bool>() == true || p["kills_all_foes"]?.GetValue<bool>() == true))
+                    {
+                        pSaves.Add(p["name"]?.GetValue<string>() ?? "?");
+                    }
+                }
+                if (pSaves.Count > 0) flags.Add((zh ? "保命/清场药:" : "Key potion: ") + string.Join("/", pSaves));
+            }
+
+            string extra = flags.Count > 0 ? "｜" + string.Join("，", flags) : "";
+            sb.AppendLine(zh
+                ? $"▸ 本轮精算：来伤 {inc} · 当前掉血 {hpNow} · 可达格挡 {blkMax} (最低掉血 {hpMin}){extra}"
+                : $"▸ Turn math: incoming {inc}, loss now {hpNow}, max block {blkMax} (min loss {hpMin}){extra}");
+
+            if (combat["forecast_next"] is JsonArray fcs && fcs.Count > 0)
+            {
+                var fParts = new List<string>();
+                foreach (JsonNode? n in fcs.Take(3))
+                {
+                    if (n is not JsonObject fc) continue;
+                    int ah = ReadInt(fc["ahead"], 1);
+                    int dmg = ReadInt(fc["dmg"], 0);
+                    double pr = ReadDouble(fc["prob"]);
+                    string foe = fc["foe"]?.GetValue<string>() ?? "?";
+                    string it = fc["intent"]?.GetValue<string>() ?? "";
+                    fParts.Add(dmg > 0
+                        ? $"T+{ah} {foe} {pr * 100:0}% {dmg}伤"
+                        : $"T+{ah} {foe} {pr * 100:0}% {it}");
+                }
+                sb.AppendLine((zh ? "▸ 未来意图预报：" : "▸ Enemy forecast: ") + string.Join("；", fParts));
+            }
+
+            if (combat["pile_forecast"] is JsonObject pf && (ReadInt(pf["draw_n"], 0) + ReadInt(pf["discard_n"], 0)) > 0)
+            {
+                string shuf = pf["reshuffle_imminent"]?.GetValue<bool>() == true ? (zh ? "(下轮洗牌)" : "(reshuffle)") : "";
+                sb.AppendLine(zh
+                    ? $"▸ 下轮抽牌超几何{shuf}：≥1防 {ReadDouble(pf["p_ge1_block"]) * 100:0}% · ≥1攻 {ReadDouble(pf["p_ge1_attack"]) * 100:0}% · 状态/诅咒 {ReadDouble(pf["p_ge1_status"]) * 100:0}%（均防 {ReadDouble(pf["e_block"]):0.0} / 均伤 {ReadDouble(pf["e_damage"]):0.0}）"
+                    : $"▸ Next-hand hypergeom{shuf}: ≥1 blk {ReadDouble(pf["p_ge1_block"]) * 100:0}%, ≥1 atk {ReadDouble(pf["p_ge1_attack"]) * 100:0}%, status {ReadDouble(pf["p_ge1_status"]) * 100:0}%");
+            }
+
+            if (top.HasValue && top.Value.Verb == Verb.PlayCard && d.Episode?.Run != null)
+            {
+                PlayerCombatState? pcs = d.Episode.Run.Players[0].PlayerCombatState;
+                int remE = Math.Max(0, (pcs?.Energy ?? 0) - EnergyCost(top.Value.Source.Card));
+                string follow = FollowUpCards(pcs, top.Value.Source.Card, remE);
+                if (follow.Length > 0) sb.AppendLine("▸ " + follow);
+            }
+        }
+
+        if (facts?["route_ahead"] is JsonObject rt)
+        {
+            sb.AppendLine(zh
+                ? $"▸ 前路压力：距Boss {ReadInt(rt["rows_to_boss"], 0)} 层 · 距火堆 {ReadInt(rt["rest_dist"], 0)} 步（含 {ReadInt(rt["elites_to_rest"], 0)} 精英/{ReadInt(rt["fights_to_rest"], 0)} 战）· 距商店 {ReadInt(rt["shop_dist"], 0)} 步"
+                : $"▸ Route: {ReadInt(rt["rows_to_boss"], 0)} rows to boss, rest in {ReadInt(rt["rest_dist"], 0)} ({ReadInt(rt["elites_to_rest"], 0)} elites/{ReadInt(rt["fights_to_rest"], 0)} fights), shop in {ReadInt(rt["shop_dist"], 0)}");
+        }
+
+        if (facts?["rest"] is JsonObject rest)
+        {
+            int eff = ReadInt(rest["effective_heal"], 0);
+            int ov = ReadInt(rest["overheal"], 0);
+            double pct = ReadDouble(rest["post_heal_pct"]);
+            sb.AppendLine(zh
+                ? $"▸ 火堆精算：休息净回 {eff} HP（溢出 {ov}，回后 {pct * 100:0}% HP）"
+                : $"▸ Rest math: net heal +{eff} HP (overheal {ov}, post {pct * 100:0}% HP)");
+        }
+
+        if (facts?["map_candidates"] is JsonArray mc && mc.Count > 0)
+        {
+            var mParts = new List<string>();
+            foreach (JsonNode? n in mc.Take(4))
+            {
+                if (n is not JsonObject c) continue;
+                int ar = ReadInt(c["action_row"], -1);
+                string lbl = ar >= 0 && ar < labels.Count ? labels[ar] : (c["point_type"]?.GetValue<string>() ?? "?");
+                if (c["route"] is JsonObject cr)
+                {
+                    mParts.Add($"{lbl}: 精英{ReadInt(cr["elites_to_boss"], 0)}/火堆距{ReadInt(cr["rest_dist"], 0)}/商店距{ReadInt(cr["shop_dist"], 0)}");
+                }
+            }
+            if (mParts.Count > 0)
+            {
+                sb.AppendLine((zh ? "▸ 候选路线对比：\n  " : "▸ Route branches:\n  ") + string.Join("\n  ", mParts));
+            }
+        }
+
+        return sb.ToString().TrimEnd();
+    }
+
+    private static string BuildDiagnostics(
+        RunState? run,
+        Decision d,
+        JsonObject? facts,
+        LegalAction? top,
+        LegalAction? second,
+        IReadOnlyList<string> labels,
+        bool zh)
+    {
+        if (run == null || run.Players.Count == 0)
+        {
+            return zh ? "开始一局后会分析当前构筑与卡手率。" : "Build & brick diagnostics appear once a run starts.";
+        }
         Player player = run.Players[0];
-        PlayerCombatState? pcs = player.PlayerCombatState;
-        int energy = pcs?.Energy ?? 0;
-        int incoming = IncomingDamage(cc, player, out int hits);
-        int block = player.Creature.Block;
-        string hand = pcs == null ? "" : string.Join("、", pcs.Hand.Cards.Select(Labels.Card));
-        if (a.Verb == Verb.PlayCard)
-        {
-            CardModel card = a.Source.Card;
-            int cost = EnergyCost(card);
-            string follow = FollowUpCards(pcs, card, energy - cost);
-            if (card.Type == CardType.Attack)
-            {
-                Creature? target = a.Target.IsNone ? null : a.Target.Creature;
-                string targetState = target == null ? "" : (zh ? $"{target.Name}（{target.CurrentHp} HP / {target.Block} 格挡）" : $"{target.Name} ({target.CurrentHp} HP/{target.Block} block)");
-                int damage = BaseVar(card, "Damage");
-                string lethal = target != null && damage > 0
-                    ? (damage >= target.CurrentHp + target.Block
-                        ? (zh ? $"按基础伤害 {damage} 已覆盖目标当前有效生命，具备直接减员条件。" : $"Base damage {damage} reaches the target's effective HP.")
-                        : (zh ? $"基础伤害 {damage} 尚不能直接减员，重点是压低它后续的行动价值。" : $"Base damage {damage} is short of immediate removal."))
-                    : "";
-                return zh
-                    ? $"第 {cc.State.RoundNumber} 回合公开意图约 {incoming} 伤害（{hits} 次）。首选【{Labels.Card(card)}】集火 {targetState}：{lethal} 这决定下轮还要不要为该敌人预留防御。{follow}"
-                    : $"Incoming is about {incoming} over {hits} attacks. [{Labels.Card(card)}] targets {targetState}. {lethal} This determines whether that enemy still forces defense next turn. {follow}";
-            }
-            if (card.GainsBlock)
-            {
-                int gain = BaseVar(card, "Block");
-                int before = Math.Max(0, incoming - block);
-                int after = Math.Max(0, incoming - block - gain);
-                return zh
-                    ? $"公开意图约 {incoming}，当前格挡 {block}，未出牌前预计承伤 {before}。【{Labels.Card(card)}】提供约 {gain} 格挡后，理论承伤降至 {after}。它购买的是后续可继续进攻的空间；若 {after} 仍很高，次选的进攻/药水线路可能更好。{follow}"
-                    : $"Incoming {incoming}, block {block}: expected HP loss falls from {before} to {after} with [{Labels.Card(card)}]. If {after} remains high, compare the offensive or potion line. {follow}";
-            }
-            if (card.Type == CardType.Power)
-            {
-                return zh
-                    ? $"第 {cc.State.RoundNumber} 回合、公开意图约 {incoming}。先出【{Labels.Card(card)}】是在用本轮约 {Math.Max(0, incoming - block)} 的承伤空间换后续每回合的引擎收益；关键检查它能否在剩余战斗中收回成本，以及之后每回合是否有足够动作喂给它。{follow}"
-                    : $"On turn {cc.State.RoundNumber} with {incoming} incoming, [{Labels.Card(card)}] spends this turn's survivable HP to improve every later turn. Check remaining fight length and whether later hands can feed the engine. {follow}";
-            }
-            return zh
-                ? $"【{Labels.Card(card)}】费用 {cost}，当前能量 {energy}。它改变的是后续牌序与可行动作，而不是单卡评分。{follow}"
-                : $"[{Labels.Card(card)}] costs {cost} of {energy}. Its value is the follow-up sequence it enables. {follow}";
-        }
-        if (a.Verb == Verb.EndTurn)
-        {
-            string remaining = pcs == null ? "" : string.Join("、", pcs.Hand.Cards.Where(c => c != null).Take(4).Select(Labels.Card));
-            return zh
-                ? $"当前仍有 {energy} 能量，手牌为【{hand}】。AI 选择结束，说明它不接受剩余动作带来的牌序、费用或资源代价；这里应重点检查【{remaining}】留到下回合是否会形成更完整的出牌序列。"
-                : $"With {energy} energy and [{hand}] remaining, the model rejects their costs in favor of a stronger next-turn sequence.";
-        }
-        if (a.Verb == Verb.UsePotion)
-        {
-            return zh
-                ? $"公开意图约 {incoming}，当前格挡 {block}。这瓶药水是在换后续线路：若能直接改变减员、斩杀或引擎启动时点就值得；若只把承伤推迟一回合，应与次选的永久收益比较。"
-                : $"With {incoming} incoming and {block} block, use the potion only if it changes removal, lethal, or engine timing—not merely to delay HP loss.";
-        }
-        return zh ? $"公开意图约 {incoming}，当前能量 {energy}、格挡 {block}、手牌【{hand}】。比较动作时应看它们如何改变下一轮，而不是只看本回合数值。" : $"Incoming {incoming}, energy {energy}, block {block}, hand [{hand}]. Compare actions by their next-turn consequences.";
-    }
+        StringBuilder sb = new StringBuilder();
 
-    private static string Compare(Decision d, LegalAction? top, LegalAction? second, string topLabel, string secondLabel)
-    {
-        bool zh = Labels.Chinese;
-        if (top == null || second == null) return "";
-        LegalAction a = top.Value;
-        LegalAction b = second.Value;
-        if (a.Verb == Verb.PlayCard && b.Verb == Verb.PlayCard && a.Source.Card == b.Source.Card && !a.Target.Equals(b.Target))
+        if (facts?["deck"] is JsonObject dk)
         {
-            Creature x = a.Target.Creature;
-            Creature y = b.Target.Creature;
-            return zh
-                ? $"同一张牌打 {x.Name}（{x.CurrentHp} HP）还是 {y.Name}（{y.CurrentHp} HP）。首选是在优化减员顺序；判断依据是各自下一步意图和能否本轮击杀，而不是目标血量越低越机械优先。"
-                : $"The same card targets {x.Name} ({x.CurrentHp} HP) or {y.Name} ({y.CurrentHp} HP). Compare their next intents and removal thresholds.";
+            string boss = (facts["run"] as JsonObject)?["boss"]?.GetValue<string>() ?? "";
+            string boss2 = (facts["run"] as JsonObject)?["second_boss"]?.GetValue<string>() ?? "";
+            int remPrice = ReadInt(dk["next_removal_price"], -1);
+            int weakRem = ReadInt(dk["weak_pool_remaining"], -1);
+            sb.AppendLine(zh
+                ? $"牌组 {ReadInt(dk["deck_size"], player.Deck.Cards.Count)} 张（攻{ReadInt(dk["attacks"], 0)} / 技{ReadInt(dk["skills"], 0)} / 能{ReadInt(dk["powers"], 0)} / 状态诅咒{ReadInt(dk["curses_statuses"], 0)}），基础打防 {ReadInt(dk["basic_strikes"], 0)}/{ReadInt(dk["basic_defends"], 0)}，均费 {ReadDouble(dk["avg_cost"]):0.00}。"
+                : $"Deck {ReadInt(dk["deck_size"], player.Deck.Cards.Count)} ({ReadInt(dk["attacks"], 0)}A/{ReadInt(dk["skills"], 0)}S/{ReadInt(dk["powers"], 0)}P), basics {ReadInt(dk["basic_strikes"], 0)}/{ReadInt(dk["basic_defends"], 0)}, avg cost {ReadDouble(dk["avg_cost"]):0.00}.");
+            sb.Append(zh
+                ? $"5张起手卡手率：0防 {ReadDouble(dk["p_brick_no_block_5"]) * 100:0.1}%｜0攻 {ReadDouble(dk["p_brick_no_attack_5"]) * 100:0.1}%"
+                : $"5-card brick odds: 0-block {ReadDouble(dk["p_brick_no_block_5"]) * 100:0.1}% | 0-attack {ReadDouble(dk["p_brick_no_attack_5"]) * 100:0.1}%");
+            if (remPrice > 0) sb.Append(zh ? $"｜下次删牌 {remPrice}G" : $" | next removal {remPrice}G");
+            if (weakRem >= 0) sb.Append(zh ? $"｜弱怪池余 {weakRem}" : $" | weak pool {weakRem}");
+            sb.AppendLine();
+            if (!string.IsNullOrEmpty(boss))
+            {
+                sb.AppendLine(zh
+                    ? $"本幕目标 Boss：{boss}" + (!string.IsNullOrEmpty(boss2) ? $" + 二段 {boss2}" : "")
+                    : $"Act Boss: {boss}" + (!string.IsNullOrEmpty(boss2) ? $" + {boss2}" : ""));
+            }
         }
-        if (a.Verb == Verb.PlayCard && b.Verb == Verb.PlayCard)
+        else
         {
-            return zh
-                ? $"【{topLabel}】与【{secondLabel}】代表两条出牌顺序。先检查首选打完后剩余费用能接什么，再检查次选是否会错过减员或引擎启动窗口；不要只比较两张牌的即时伤害。"
-                : $"Compare the legal follow-ups and remaining energy after each line, plus removal and engine timing—not just immediate damage.";
+            sb.AppendLine(zh ? $"牌组 {player.Deck.Cards.Count} 张。" : $"Deck: {player.Deck.Cards.Count} cards.");
         }
-        if (a.Verb is Verb.PickOfferCard or Verb.SelectCard && b.Verb is Verb.PickOfferCard or Verb.SelectCard)
-        {
-            return zh
-                ? $"【{topLabel}】与【{secondLabel}】要按现有组件分工比较：一个可能补引擎，另一个可能补启动或防御。若功能重复，优先考虑牌序稀释；若功能互补，才谈得上构筑上限。"
-                : "Compare their actual roles in the deck: engine, setup, or defense. Prefer the missing role rather than a generic power rating.";
-        }
-        if (a.Verb == Verb.Travel && b.Verb == Verb.Travel)
-        {
-            return zh
-                ? $"【{topLabel}】与【{secondLabel}】的区别是后续资源顺序：精英先看启动条件，火堆先看下一战需求，商店先看能否买到真正的构筑组件。"
-                : "Compare the resource sequence: elite setup requirements, rest needs for the next fight, and whether the shop offers a real build piece.";
-        }
-        return zh
-            ? $"【{topLabel}】与【{secondLabel}】概率接近时，应保留自己的判断：首选只是模型在整局估值上略占优势，并非唯一可打线路。"
-            : "When probabilities are close, the top choice is only a slight model preference, not the only viable line.";
-    }
 
-    private static string ArchetypeLesson(RunState? run, LegalAction? top, LegalAction? second)
-    {
-        bool zh = Labels.Chinese;
-        if (run == null || run.Players.Count == 0) return zh ? "开始一局后会分析当前构筑。" : "Build analysis appears after a run starts.";
-        Player player = run.Players[0];
+        // Archetype setup/payoff completion check
         var complete = new List<(ArchetypeRule Rule, List<string> Setup, List<string> Payoff)>();
         var partial = new List<(ArchetypeRule Rule, List<string> Setup, List<string> Payoff)>();
         foreach (ArchetypeRule rule in Rules)
@@ -315,39 +689,279 @@ public static class LearningCoach
         }
         complete.Sort((a, b) => (b.Setup.Count + b.Payoff.Count).CompareTo(a.Setup.Count + a.Payoff.Count));
         partial.Sort((a, b) => (b.Setup.Count + b.Payoff.Count).CompareTo(a.Setup.Count + a.Payoff.Count));
-        StringBuilder sb = new StringBuilder();
-        sb.Append(zh ? $"牌组 {player.Deck.Cards.Count} 张。" : $"Deck: {player.Deck.Cards.Count} cards. ");
+
         if (complete.Count > 0)
         {
             var main = complete[0];
-            sb.Append(zh
-                ? $"可称【{main.Rule.Name}】：启动件【{string.Join("、", main.Setup)}】，收益件【{string.Join("、", main.Payoff)}】。后续补{main.Rule.Next}。"
-                : $"[{main.Rule.Name}] has both setup and payoff pieces. Next: {main.Rule.Next}.");
+            sb.AppendLine(zh
+                ? $"主轴引擎【{main.Rule.Name}】：启动【{string.Join("、", main.Setup)}】+ 兑现【{string.Join("、", main.Payoff)}】；后续重点补：{main.Rule.Next}。"
+                : $"Core engine [{main.Rule.Name}]: setup [{string.Join(", ", main.Setup)}] + payoff [{string.Join(", ", main.Payoff)}].");
         }
         else
         {
-            sb.Append(zh ? "尚未成型，不贴流派标签。" : "No complete engine; do not assign an archetype yet.");
+            sb.Append(zh ? "引擎状态：尚未闭环（不硬贴流派）。" : "Engine: incomplete (no locked archetype).");
             foreach (var item in partial.Take(2))
             {
                 if (item.Setup.Count > 0)
-                {
-                    sb.Append(zh ? $" 【{item.Rule.Name}】只有启动件【{string.Join("、", item.Setup)}】，还缺兑现收益。" : $" [{item.Rule.Name}] has setup but no payoff.");
-                }
+                    sb.Append(zh ? $" 【{item.Rule.Name}】有启动[{string.Join("、", item.Setup)}]缺兑现；" : $" [{item.Rule.Name}] has setup, needs payoff;");
                 else
-                {
-                    sb.Append(zh ? $" 【{item.Rule.Name}】只有收益件【{string.Join("、", item.Payoff)}】，还缺启动手段。" : $" [{item.Rule.Name}] has payoff but no setup.");
-                }
+                    sb.Append(zh ? $" 【{item.Rule.Name}】有兑现[{string.Join("、", item.Payoff)}]缺启动；" : $" [{item.Rule.Name}] has payoff, needs setup;");
+            }
+            sb.AppendLine();
+        }
+
+        // Candidate offer card copies & removal ratings
+        if (facts?["offers"] is JsonArray offers && offers.Count > 0)
+        {
+            var oLines = new List<string>();
+            foreach (JsonNode? n in offers.Take(5))
+            {
+                if (n is not JsonObject o) continue;
+                int ar = ReadInt(o["action_row"], -1);
+                string nm = ar >= 0 && ar < labels.Count ? labels[ar] : (o["name"]?.GetValue<string>() ?? "?");
+                int copies = ReadInt(o["copies_owned"], 0);
+                double? remR = ReadNullableDouble(o["removal_rating"]);
+                int upgDrop = ReadInt(o["upgrade_cost_drop"], 0);
+                var tags = new List<string>();
+                if (copies > 0) tags.Add(zh ? $"已有{copies}张" : $"{copies} owned");
+                if (upgDrop > 0) tags.Add(zh ? $"升级减{upgDrop}费" : $"-{upgDrop}E on +");
+                if (remR.HasValue) tags.Add($"删牌分{remR.Value:0.00}");
+                if (tags.Count > 0) oLines.Add($"• {nm}（{string.Join("，", tags)}）");
+            }
+            if (oLines.Count > 0)
+            {
+                sb.AppendLine(zh ? "候选牌构筑信息：" : "Offer diagnostics:");
+                foreach (string ol in oLines) sb.AppendLine("  " + ol);
             }
         }
+
         if (top.HasValue && top.Value.Source.Kind == RefKind.Card)
         {
-            sb.Append(zh ? "\n本次首选：" + CardBuildRelation(run, top.Value.Source.Card) : "");
-            if (second.HasValue && second.Value.Source.Kind == RefKind.Card)
+            sb.AppendLine((zh ? "首选组件定位：" : "Top card role: ") + CardBuildRelation(run, top.Value.Source.Card));
+            if (second.HasValue && second.Value.Source.Kind == RefKind.Card && second.Value.Source.Card != top.Value.Source.Card)
             {
-                sb.Append(zh ? "\n次选：" + CardBuildRelation(run, second.Value.Source.Card) : "");
+                sb.AppendLine((zh ? "次选组件定位：" : "Runner-up role: ") + CardBuildRelation(run, second.Value.Source.Card));
             }
         }
+
         return sb.ToString();
+    }
+
+    private static string BuildPrompt(
+        Decision d,
+        IReadOnlyList<string> labels,
+        JsonObject reply,
+        JsonObject? explainReply,
+        PolicyAnalysis policy,
+        JsonObject? facts,
+        string buildSummary)
+    {
+        RunState? run = d.Episode?.Run;
+        StringBuilder sb = new StringBuilder();
+        sb.AppendLine($"Decision: {Labels.Kind(d.Kind)}");
+
+        if (run != null && run.Players.Count > 0)
+        {
+            Player p = run.Players[0];
+            sb.AppendLine($"Run: Character={Labels.CharacterName(p.Character.Id.Entry)}, Act={run.CurrentActIndex + 1}, Floor={run.TotalFloor}, Ascension={run.AscensionLevel}, HP={p.Creature.CurrentHp}/{p.Creature.MaxHp}, Gold={p.Gold}");
+            if (facts?["run"] is JsonObject rf)
+            {
+                string boss = rf["boss"]?.GetValue<string>() ?? "";
+                string boss2 = rf["second_boss"]?.GetValue<string>() ?? "";
+                string dom = rf["dread_dominion"]?.GetValue<string>() ?? "";
+                if (boss.Length > 0) sb.AppendLine($"ActBoss={boss}" + (boss2.Length > 0 ? $", SecondBoss={boss2}" : "") + (dom.Length > 0 ? $", DreadDominion={dom}" : ""));
+            }
+            if (facts?["route_ahead"] is JsonObject rt)
+            {
+                sb.AppendLine($"RouteAhead: rows_to_boss={ReadInt(rt["rows_to_boss"], 0)}, rest_dist={ReadInt(rt["rest_dist"], 0)}, elites_to_rest={ReadInt(rt["elites_to_rest"], 0)}, fights_to_rest={ReadInt(rt["fights_to_rest"], 0)}, shop_dist={ReadInt(rt["shop_dist"], 0)}, elites_to_boss={ReadInt(rt["elites_to_boss"], 0)}");
+            }
+
+            // Deck grouped with counts
+            var deckCounts = p.Deck.Cards
+                .GroupBy(Labels.Card)
+                .Select(g => g.Count() > 1 ? $"{g.Key}x{g.Count()}" : g.Key);
+            sb.AppendLine("Deck: " + string.Join(", ", deckCounts));
+
+            // Relics with short descriptions
+            sb.AppendLine("Relics: " + string.Join("; ", p.Relics.Select(r =>
+            {
+                string desc = CardOrItemRawText("relics", r.Id.Entry);
+                return desc.Length > 0 ? $"{CleanText(r.Title)}({desc})" : CleanText(r.Title);
+            })));
+
+            // Potions with descriptions
+            var pots = p.PotionSlots.Where(pt => pt != null).Select(pt =>
+            {
+                string desc = CardOrItemRawText("potions", pt!.Id.Entry);
+                return desc.Length > 0 ? $"{CleanText(pt.Title)}({desc})" : CleanText(pt.Title);
+            }).ToList();
+            sb.AppendLine("Potions: " + (pots.Count > 0 ? string.Join("; ", pots) : "None"));
+        }
+
+        // Collect unique cards on screen (hand / offers / choices) to supply EXACT STS2 card texts (prevents LLM hallucination!)
+        var cardGlossary = new Dictionary<string, string>(StringComparer.Ordinal);
+        void AddCardGloss(CardModel? c)
+        {
+            if (c == null) return;
+            string nm = Labels.Card(c);
+            if (cardGlossary.ContainsKey(nm)) return;
+            string txt = FormatCardText(c);
+            if (txt.Length > 0) cardGlossary[nm] = txt;
+        }
+
+        if (d.Context is CombatContext cc && run != null && run.Players.Count > 0)
+        {
+            Player p = run.Players[0];
+            PlayerCombatState? pcs = p.PlayerCombatState;
+            sb.AppendLine($"Combat: Turn={cc.State.RoundNumber}, Energy={pcs?.Energy}/{pcs?.MaxEnergy}, Block={p.Creature.Block}");
+            string pPowers = FormatPowers(p.Creature);
+            if (pPowers.Length > 0) sb.AppendLine("PlayerPowers: " + pPowers);
+            if (pcs != null)
+            {
+                if (pcs.OrbQueue.Capacity > 0)
+                {
+                    string orbStr = string.Join(", ", pcs.OrbQueue.Orbs.Select(o => $"{o.Id.Entry}(P:{(int)o.PassiveVal}/E:{(int)o.EvokeVal})"));
+                    sb.AppendLine($"Orbs ({pcs.OrbQueue.Orbs.Count}/{pcs.OrbQueue.Capacity}): {(orbStr.Length > 0 ? orbStr : "Empty")}");
+                }
+                sb.AppendLine("Hand: " + string.Join(", ", pcs.Hand.Cards.Select(c =>
+                {
+                    AddCardGloss(c);
+                    return $"{Labels.Card(c)}[{EnergyCost(c)}E]";
+                })));
+                sb.AppendLine($"DrawPile ({pcs.DrawPile.Cards.Count}): " + string.Join(", ", pcs.DrawPile.Cards.GroupBy(Labels.Card).Select(g => g.Count() > 1 ? $"{g.Key}x{g.Count()}" : g.Key)));
+                sb.AppendLine($"DiscardPile ({pcs.DiscardPile.Cards.Count}): " + string.Join(", ", pcs.DiscardPile.Cards.GroupBy(Labels.Card).Select(g => g.Count() > 1 ? $"{g.Key}x{g.Count()}" : g.Key)));
+                if (pcs.ExhaustPile.Cards.Count > 0)
+                {
+                    sb.AppendLine($"ExhaustPile ({pcs.ExhaustPile.Cards.Count}): " + string.Join(", ", pcs.ExhaustPile.Cards.Take(12).Select(Labels.Card)));
+                }
+            }
+            foreach (Creature enemy in cc.Creatures.Where(c => c.IsEnemy && c.IsAlive))
+            {
+                string intents = enemy.Monster == null ? "" : string.Join(" + ", enemy.Monster.NextMove.Intents.Select(it => IntentDetail(it, p.Creature, enemy)));
+                string ep = FormatPowers(enemy);
+                sb.AppendLine($"Enemy: {enemy.Name} HP={enemy.CurrentHp}/{enemy.MaxHp} Block={enemy.Block} Intent=[{intents}]" + (ep.Length > 0 ? $" Powers=[{ep}]" : ""));
+            }
+            if (facts?["combat"] is JsonObject cf)
+            {
+                sb.AppendLine($"TurnMath: incoming={ReadInt(cf["incoming"], 0)}, hp_loss_now={ReadInt(cf["hp_loss_now"], 0)}, block_reachable={ReadInt(cf["block_reachable"], 0)}, hp_loss_min={ReadInt(cf["hp_loss_min"], 0)}, lethal_now={cf["lethal_now"]}, lethal_unavoidable={cf["lethal_unavoidable"]}");
+                if (cf["forecast_next"] is JsonArray fcs && fcs.Count > 0)
+                {
+                    sb.AppendLine("EnemyNextTurnForecast: " + string.Join("; ", fcs.Take(4).Select(n =>
+                    {
+                        if (n is not JsonObject fc) return "";
+                        return $"T+{ReadInt(fc["ahead"], 1)} {fc["foe"]?.GetValue<string>()} {ReadDouble(fc["prob"]) * 100:0}% {fc["intent"]?.GetValue<string>()} dmg={ReadInt(fc["dmg"], 0)}";
+                    })));
+                }
+                if (cf["pile_forecast"] is JsonObject pf)
+                {
+                    sb.AppendLine($"NextHandHypergeom: draw={ReadInt(pf["draw_n"], 0)}, discard={ReadInt(pf["discard_n"], 0)}, reshuffle={pf["reshuffle_imminent"]}, P(>=1 blk)={ReadDouble(pf["p_ge1_block"]):0.00}, P(>=1 atk)={ReadDouble(pf["p_ge1_attack"]):0.00}, P(status)={ReadDouble(pf["p_ge1_status"]):0.00}, E[blk]={ReadDouble(pf["e_block"]):0.1}, E[dmg]={ReadDouble(pf["e_damage"]):0.1}");
+                }
+            }
+        }
+        else
+        {
+            foreach (LegalAction a in d.Actions)
+            {
+                if (a.Source.Kind == RefKind.Card) AddCardGloss(a.Source.Card);
+            }
+        }
+
+        if (cardGlossary.Count > 0)
+        {
+            sb.AppendLine("ExactCardTexts (do NOT contradict these):");
+            foreach (var kv in cardGlossary.Take(14))
+            {
+                sb.AppendLine($"  - {kv.Key}: {kv.Value}");
+            }
+        }
+
+        sb.AppendLine("FullPolicyDistribution (Top legal actions):");
+        if (reply["actions"] is JsonArray actions)
+        {
+            foreach (JsonNode? a in actions.Take(8))
+            {
+                int row = ReadInt(a?["row"], -1);
+                bool banned = a?["banned"]?.GetValue<bool>() == true;
+                double pr = ReadDouble(a?["prob"]);
+                sb.AppendLine($"  - {LabelFor(row, labels, "?")}: prob={pr * 100:0.1}%, Δlogit={ReadDouble(a?["delta_logit"]):+0.00;-0.00;0.00}" + (banned ? " [BANNED]" : ""));
+            }
+        }
+        sb.AppendLine($"SpireNetScalars: P(Win)={(ReadNullableDouble(reply["pwin"]) is double pwS ? $"{pwS * 100:0.1}%" : "?")}, V={ReadNullableDouble(reply["value"])?.ToString("+0.000;-0.000;0.000") ?? "?"}, PostCombatHP={(ReadNullableDouble(reply["hp_pred"]) is double hpS ? $"{hpS * 100:0.0}%" : "n/a")}, FloorsLeft={ReadNullableDouble(reply["floors_pred"])?.ToString("0.1") ?? "?"}");
+        sb.AppendLine(policy.Prompt);
+
+        if (explainReply != null)
+        {
+            string cfText = FormatCounterfactuals(explainReply, labels, zh: false);
+            if (cfText.Length > 0) sb.AppendLine(cfText);
+            string caText = FormatCausalAndAttention(explainReply, labels, zh: false);
+            if (caText.Length > 0) sb.AppendLine(caText);
+        }
+
+        sb.AppendLine("DeckBuildDiagnostics:\n" + buildSummary);
+        return sb.ToString();
+    }
+
+    private static string FormatPowers(Creature c)
+    {
+        if (c.Powers == null || c.Powers.Count == 0) return "";
+        return string.Join(", ", c.Powers.Select(pw => $"{CleanText(pw.Title)}({pw.Amount})"));
+    }
+
+    private static string IntentDetail(AbstractIntent intent, Creature player, Creature enemy)
+    {
+        if (intent is AttackIntent atk)
+        {
+            try
+            {
+                int single = Math.Max(0, atk.GetSingleDamage(new[] { player }, enemy));
+                int rep = Math.Max(1, atk.Repeats);
+                return rep > 1 ? $"Attack {single}x{rep}={single * rep}" : $"Attack {single}";
+            }
+            catch
+            {
+                return $"Attack x{Math.Max(1, atk.Repeats)}";
+            }
+        }
+        return intent.IntentType.ToString();
+    }
+
+    private static string CardOrItemRawText(string table, string entryKey)
+    {
+        try
+        {
+            string? raw = LocText.Raw(table, entryKey + ".description");
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            return StripMarkup(raw);
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static string FormatCardText(CardModel card)
+    {
+        string raw = CardOrItemRawText("cards", card.Id.Entry);
+        var vals = new List<string>();
+        int dmg = BaseVar(card, "Damage");
+        int blk = BaseVar(card, "Block");
+        if (dmg > 0) vals.Add($"Dmg={dmg}");
+        if (blk > 0) vals.Add($"Blk={blk}");
+        string numPrefix = vals.Count > 0 ? $"[{string.Join(",", vals)}] " : "";
+        return (numPrefix + raw).Trim();
+    }
+
+    private static string StripMarkup(string raw)
+    {
+        StringBuilder sb = new StringBuilder(raw.Length);
+        int depth = 0;
+        foreach (char ch in raw)
+        {
+            if (ch == '[') depth++;
+            else if (ch == ']' && depth > 0) depth--;
+            else if (depth == 0) sb.Append(ch == '\n' || ch == '\r' ? ' ' : ch);
+        }
+        return sb.ToString().Trim();
     }
 
     private static List<string> MatchingCards(Player player, string[] ids)
@@ -368,44 +982,27 @@ public static class LearningCoach
             string role = setup ? (zh ? "启动件" : "setup") : (zh ? "收益件" : "payoff");
             bool otherSide = setup ? MatchingCards(player, rule.Payoff).Count > 0 : MatchingCards(player, rule.Setup).Count > 0;
             return zh
-                ? $"【{Labels.Card(card)}】是【{rule.Name}】的{role}；另一侧{(otherSide ? "已有组件，可以按完整联动评估" : "尚缺组件，单拿这张还不能称为成型流派")}。"
-                : $"[{Labels.Card(card)}] is {role} for [{rule.Name}]; the other side is {(otherSide ? "present" : "missing")}.";
+                ? $"【{Labels.Card(card)}】属【{rule.Name}】{role}；另一侧{(otherSide ? "已就位，构成闭环联动" : "尚缺组件，单卡不能算成型")}"
+                : $"[{Labels.Card(card)}] is {role} for [{rule.Name}]; counterpart {(otherSide ? "present" : "missing")}.";
         }
         return zh
-            ? $"【{Labels.Card(card)}】未进入已识别的联动。先明确它负责启动、过牌、费用、防御还是收尾，不因为一张泛用强卡就硬归入某个流派。"
-            : $"[{Labels.Card(card)}] has no recognized engine link; evaluate its actual role instead of forcing an archetype.";
+            ? $"【{Labels.Card(card)}】为泛用/功能位（费用 {EnergyCost(card)}），按即时数值与牌序负担评估"
+            : $"[{Labels.Card(card)}] is a standalone/utility piece (cost {EnergyCost(card)}).";
     }
 
     private static string FollowUpCards(PlayerCombatState? pcs, CardModel used, int remainingEnergy)
     {
         if (pcs == null) return "";
-        string next = string.Join("、", pcs.Hand.Cards.Where(c => c != used && EnergyCost(c) <= remainingEnergy).Take(3).Select(Labels.Card));
-        return Labels.Chinese
-            ? $" 出后约剩 {Math.Max(0, remainingEnergy)} 能量，可继续接【{next}】；若只能留下无法形成联动的低费动作，首选的价值也要重新评估。"
-            : $" About {Math.Max(0, remainingEnergy)} energy remains for [{next}].";
-    }
-
-    private static int IncomingDamage(CombatContext cc, Player player, out int hits)
-    {
-        int total = 0;
-        hits = 0;
-        foreach (Creature enemy in cc.Creatures.Where(c => c.IsEnemy && c.IsAlive))
+        var playable = pcs.Hand.Cards.Where(c => c != used && EnergyCost(c) <= remainingEnergy).Take(4).Select(Labels.Card).ToList();
+        if (playable.Count == 0)
         {
-            if (enemy.Monster == null) continue;
-            foreach (AbstractIntent intent in enemy.Monster.NextMove.Intents)
-            {
-                if (intent is not AttackIntent attack) continue;
-                try
-                {
-                    int single = Math.Max(0, attack.GetSingleDamage(new[] { player.Creature }, enemy));
-                    int repeats = Math.Max(1, attack.Repeats);
-                    total += single * repeats;
-                    hits += repeats;
-                }
-                catch { }
-            }
+            return Labels.Chinese
+                ? $"出牌后余 {remainingEnergy} 费，手牌无后续可接动作"
+                : $"{remainingEnergy}E left; no playable follow-ups in hand";
         }
-        return total;
+        return Labels.Chinese
+            ? $"出牌后余 {remainingEnergy} 费，可衔接【{string.Join("、", playable)}】"
+            : $"{remainingEnergy}E left -> follow-ups [{string.Join(", ", playable)}]";
     }
 
     private static int EnergyCost(CardModel card)
@@ -425,14 +1022,6 @@ public static class LearningCoach
         catch { return 0; }
     }
 
-    private static string CoreCards(RunState? run, int count)
-    {
-        if (run == null) return "?";
-        IEnumerable<CardModel> cards = run.Players[0].Deck.Cards.Where(c => c.Type == CardType.Power);
-        if (!cards.Any()) cards = run.Players[0].Deck.Cards.Where(c => c.Id.Entry.Contains("STRIKE") == false && c.Id.Entry.Contains("DEFEND") == false);
-        return string.Join("、", cards.Take(count).Select(Labels.Card));
-    }
-
     private static bool Matches(CardModel card, string[] keys)
     {
         string id = card.Id.Entry.ToUpperInvariant();
@@ -441,65 +1030,13 @@ public static class LearningCoach
 
     private static string LabelFor(int row, IReadOnlyList<string> labels, string fallback) => row >= 0 && row < labels.Count ? labels[row] : fallback;
 
-    private static string BuildPrompt(Decision d, IReadOnlyList<string> labels, JsonObject reply, string lesson)
-    {
-        bool zh = Labels.Chinese;
-        RunState? run = d.Episode?.Run;
-        StringBuilder sb = new StringBuilder();
-        sb.AppendLine(zh
-            ? "你是《杀戮尖塔2》高手教练。读者不需要基础规则科普，也不接受‘调整节奏、提高协同、换取后续收益’这类没有具体对象的空话。必须引用局面中的具体牌名、目标、费用、HP、公开意图、手牌和首选/次选，分析未来 2–4 回合与后续楼层的可执行线路。输出：1 首选动作后应接什么及为什么；2 首选与次选分别会错过什么；3 可量化的风险与替代线；4 当前构筑缺的具体组件。不要声称读取隐藏信息或保证绝对最优，控制在 700 字内。"
-            : "Coach an expert using concrete card names, targets, costs, HP, intents, hand, and runner-up choices. Give executable follow-up lines for the next 2–4 turns and later floors, explicit tradeoffs, measurable risks, and missing build pieces. Avoid generic tempo/synergy language and basic rules.");
-        sb.AppendLine("Decision: " + Labels.Kind(d.Kind));
-        if (run != null)
-        {
-            Player p = run.Players[0];
-            sb.AppendLine($"Character={Labels.CharacterName(p.Character.Id.Entry)}, Act={run.CurrentActIndex + 1}, Floor={run.TotalFloor}, Ascension={run.AscensionLevel}, HP={p.Creature.CurrentHp}/{p.Creature.MaxHp}, Gold={p.Gold}");
-            sb.AppendLine("Deck=" + string.Join(", ", p.Deck.Cards.Select(Labels.Card)));
-            sb.AppendLine("Relics=" + string.Join(", ", p.Relics.Select(r => CleanText(r.Title))));
-        }
-        if (d.Context is CombatContext cc)
-        {
-            var pcs = run?.Players[0].PlayerCombatState;
-            sb.AppendLine($"Combat turn={cc.State.RoundNumber}, Energy={pcs?.Energy}, Block={run?.Players[0].Creature.Block}");
-            if (pcs != null) sb.AppendLine("Hand=" + string.Join(", ", pcs.Hand.Cards.Select(Labels.Card)));
-            if (run != null) sb.AppendLine("Public incoming damage estimate=" + IncomingDamage(cc, run.Players[0], out int hits) + $" over {hits} attacks");
-            foreach (var creature in cc.Creatures.Where(c => c.IsEnemy && c.IsAlive))
-            {
-                string intents = creature.Monster == null ? "" : string.Join("/", creature.Monster.NextMove.Intents.Select(IntentText));
-                sb.AppendLine($"Enemy={creature.Name}, HP={creature.CurrentHp}/{creature.MaxHp}, Block={creature.Block}, Intent={intents}");
-            }
-        }
-        sb.AppendLine("Ranked actions:");
-        if (reply["actions"] is JsonArray actions)
-        {
-            foreach (var a in actions.Take(5))
-            {
-                int row = ReadInt(a?["row"], -1);
-                sb.AppendLine($"- {LabelFor(row, labels, "?")}: probability={ReadDouble(a?["prob"]):0.000}, delta_logit={ReadDouble(a?["delta_logit"]):0.00}");
-            }
-        }
-        sb.AppendLine($"PWin={ReadNullableDouble(reply["pwin"])?.ToString("0.000") ?? "unknown"}, Value={ReadNullableDouble(reply["value"])?.ToString("0.000") ?? "unknown"}, PostCombatHP={ReadNullableDouble(reply["hp_pred"])?.ToString("0.000") ?? "unknown"}");
-        sb.AppendLine("Local build observation: " + lesson);
-        return sb.ToString();
-    }
-
-    private static string IntentText(AbstractIntent intent) => intent is AttackIntent attack ? $"{intent.IntentType} x{attack.Repeats}" : intent.IntentType.ToString();
-
     private static string CleanText(LocString? text)
     {
         if (text == null || text.IsEmpty) return "?";
         string raw;
         try { raw = text.GetFormattedText(); }
         catch { raw = text.LocEntryKey ?? "?"; }
-        StringBuilder sb = new StringBuilder(raw.Length);
-        int depth = 0;
-        foreach (char ch in raw)
-        {
-            if (ch == '[') depth++;
-            else if (ch == ']' && depth > 0) depth--;
-            else if (depth == 0) sb.Append(ch);
-        }
-        return sb.ToString().Trim();
+        return StripMarkup(raw);
     }
 
     private static int ReadInt(JsonNode? node, int fallback) => node != null && node.GetValueKind() == System.Text.Json.JsonValueKind.Number ? (int)node : fallback;

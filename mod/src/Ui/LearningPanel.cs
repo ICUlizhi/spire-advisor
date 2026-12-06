@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
+using System.Text;
 using Godot;
 using SpireAdvisor.Decisions;
+using SpireAdvisor.Learning;
 
 namespace SpireAdvisor.Ui;
 
@@ -8,24 +11,56 @@ public sealed class LearningPanel
 {
     private readonly CanvasLayer _layer;
     private readonly Panel _panel;
-    private VBoxContainer _root = null!;
+    private readonly VBoxContainer _root;
+    private readonly HBoxContainer _tabBar;
+    private readonly Button[] _tabButtons = new Button[4];
     private readonly ScrollContainer _scroll;
+    private readonly VBoxContainer _body;
+
+    // Compact summary & always-visible last-move review flash
+    private readonly Label _titleLabel;
     private readonly Label _summary;
-    private readonly Label _intent;
-    private readonly Label _lesson;
+    private readonly Label _reviewBanner;
+
+    // Tab 0: High-level Intent, Distributions, Counterfactuals, Causal Ablation
+    private readonly VBoxContainer _tabIntent;
+    private readonly Label _deepBadge;
+    private readonly Button _reExplainBtn;
+    private readonly Label _intentLabel;
+
+    // Tab 1: Post-Move Review & Run Key Divergences
+    private readonly VBoxContainer _tabReview;
+    private readonly Label _reviewLatestLabel;
+    private readonly Label _reviewHistoryLabel;
+    private readonly Button _kimiReviewBtn;
+
+    // Tab 2: Build, Brick Odds & Archetype
+    private readonly VBoxContainer _tabBuild;
+    private readonly Label _buildLabel;
+
+    // Tab 3: On-Demand Kimi Grandmaster Coaching
+    private readonly VBoxContainer _tabKimi;
+    private readonly Button _kimiFastBtn;
+    private readonly Button _kimiDeepBtn;
+    private readonly Button _kimiDivBtn;
+    private readonly Label _kimiStatus;
     private readonly Label _kimiText;
-    private readonly Label _status;
-    private readonly Button _kimiButton;
+
     private readonly Button _expandButton;
-    private readonly HBoxContainer _actions;
     private readonly float _scale;
     private bool _dragging;
     private Vector2 _dragOffset;
     private bool _positioned;
     private bool _expanded;
+    private int _activeTab;
+    private bool _blindMode;
+    private int _divergenceCount;
 
     public Action? CloseRequested;
-    public Action? KimiRequested;
+    public Action? OpenSettingsRequested;
+    public Action? DeepExplainRequested;
+    public Action<bool>? KimiRequested; // bool deep
+    public Action<bool>? KimiReviewRequested; // bool deep
     public bool Visible => _layer.Visible;
 
     public LearningPanel(Node parent, float scale)
@@ -34,6 +69,7 @@ public sealed class LearningPanel
         bool zh = Labels.Chinese;
         _layer = new CanvasLayer { Layer = 92, Name = "SpireAdvisorLearning", Visible = false };
         parent.AddChild(_layer);
+
         _panel = new Panel
         {
             MouseFilter = Control.MouseFilterEnum.Stop,
@@ -43,14 +79,14 @@ public sealed class LearningPanel
         };
         StyleBoxFlat box = new StyleBoxFlat
         {
-            BgColor = new Color(0.045f, 0.065f, 0.075f, 0.94f),
+            BgColor = new Color(0.042f, 0.062f, 0.078f, 0.95f),
             BorderColor = new Color(Hud.Good, 0.88f),
-            ShadowColor = new Color(0, 0, 0, 0.55f),
+            ShadowColor = new Color(0, 0, 0, 0.60f),
             ShadowSize = (int)(14 * _scale),
         };
         box.SetBorderWidthAll(Math.Max(1, (int)(2 * _scale)));
         box.SetCornerRadiusAll((int)(10 * _scale));
-        box.SetContentMarginAll(13 * _scale);
+        box.SetContentMarginAll(12 * _scale);
         _panel.AddThemeStyleboxOverride("panel", box);
         _layer.AddChild(_panel);
 
@@ -60,12 +96,14 @@ public sealed class LearningPanel
             SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
             SizeFlagsVertical = Control.SizeFlags.ShrinkBegin,
         };
-        VBoxContainer root = _root;
-        root.AddThemeConstantOverride("separation", (int)(7 * _scale));
-        _panel.AddChild(root);
+        _root.AddThemeConstantOverride("separation", (int)(6 * _scale));
+        _panel.AddChild(_root);
+
+        // ---- Header Row ----
         HBoxContainer head = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-        root.AddChild(head);
-        MakeLabel(head, zh ? "◎ 学习 · 高阶思路" : "◎ Expert Learning", 15, Hud.Good, true);
+        head.AddThemeConstantOverride("separation", (int)(6 * _scale));
+        _root.AddChild(head);
+        _titleLabel = MakeLabel(head, zh ? "◎ 高阶学习" : "◎ Grandmaster Coach", 14, Hud.Good, true);
         Control spacer = new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore };
         head.AddChild(spacer);
         MakeLabel(head, "F5", 11, Hud.GoldDim);
@@ -78,44 +116,113 @@ public sealed class LearningPanel
             CloseRequested?.Invoke();
         };
 
-        _actions = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
-        root.AddChild(_actions);
-        _kimiButton = MakeButton(_actions, zh ? "Kimi 深入讲解" : "Ask Kimi", Hud.Good);
-        _kimiButton.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        _kimiButton.Pressed += () => KimiRequested?.Invoke();
-        Button settings = MakeButton(_actions, zh ? "Token 设置 (F11)" : "Token Settings (F11)", Hud.Gold);
-        settings.Pressed += () => OpenSettingsRequested?.Invoke();
+        // ---- Always-visible Post-Move Review Banner (hidden when empty) ----
+        _reviewBanner = MakeLabel(_root, "", 12, Hud.Gold, true);
+        _reviewBanner.Visible = false;
 
-        _summary = MakeLabel(root, zh ? "等待当前推荐…" : "Waiting for the current recommendation…", 12, Hud.Cream);
-        _summary.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        // ---- Compact Summary (visible when collapsed) ----
+        _summary = MakeLabel(_root, zh ? "等待当前推荐…" : "Waiting for recommendation…", 12, Hud.Cream);
 
+        // ---- Tab Bar (visible when expanded) ----
+        _tabBar = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
+        _tabBar.AddThemeConstantOverride("separation", (int)(5 * _scale));
+        _root.AddChild(_tabBar);
+        string[] tabNames = zh
+            ? new[] { "高阶意图", "复盘(0)", "构筑", "Kimi教练" }
+            : new[] { "Intent", "Review(0)", "Build", "Kimi" };
+        for (int i = 0; i < 4; i++)
+        {
+            int tabIdx = i;
+            Button tb = MakeButton(_tabBar, tabNames[i], i == 0 ? Hud.Good : Hud.Gold);
+            tb.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            tb.Pressed += () => SelectTab(tabIdx);
+            _tabButtons[i] = tb;
+        }
+
+        // ---- Scrollable Expanded Body ----
         _scroll = new ScrollContainer
         {
             HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
             VerticalScrollMode = ScrollContainer.ScrollMode.Auto,
-            SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+            SizeFlagsVertical = Control.SizeFlags.ExpandFill,
             MouseFilter = Control.MouseFilterEnum.Pass,
             Visible = false,
         };
-        root.AddChild(_scroll);
-        VBoxContainer body = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore };
-        body.AddThemeConstantOverride("separation", (int)(6 * _scale));
-        _scroll.AddChild(body);
+        _root.AddChild(_scroll);
+        _body = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore };
+        _body.AddThemeConstantOverride("separation", (int)(6 * _scale));
+        _scroll.AddChild(_body);
 
-        MakeLabel(body, zh ? "后续高阶意图" : "High-Level Intent", 13, Hud.Gold, true);
-        _intent = MakeLabel(body, "", 14, Hud.Cream);
-        MakeLabel(body, zh ? "流派与构筑学习" : "Build & Archetype", 13, Hud.Gold, true);
-        _lesson = MakeLabel(body, "", 14, Hud.Cream);
-        HSeparator sep = new HSeparator { MouseFilter = Control.MouseFilterEnum.Ignore };
-        body.AddChild(sep);
-        MakeLabel(body, "Kimi · " + (zh ? "深入讲解" : "Detailed Coaching"), 13, Hud.Gold, true);
-        _kimiText = MakeLabel(body, zh ? "点击按钮后生成；不会自动发送局面或消耗 Token。" : "Generated only on demand; no automatic game-state upload or token use.", 13, Hud.Muted);
-        _status = MakeLabel(body, "", 12, Hud.Mid);
+        // Tab 0: Intent & Distributions
+        _tabIntent = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore };
+        _tabIntent.AddThemeConstantOverride("separation", (int)(6 * _scale));
+        _body.AddChild(_tabIntent);
+        HBoxContainer intentTools = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        intentTools.AddThemeConstantOverride("separation", (int)(6 * _scale));
+        _tabIntent.AddChild(intentTools);
+        _deepBadge = MakeLabel(intentTools, zh ? "即时分布就绪" : "Instant dist ready", 11, Hud.Muted);
+        _deepBadge.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _reExplainBtn = MakeButton(intentTools, zh ? "↻ 反事实/因果归因" : "↻ Deep Explain", Hud.Good);
+        _reExplainBtn.Pressed += () => DeepExplainRequested?.Invoke();
+        _intentLabel = MakeLabel(_tabIntent, "", 13, Hud.Cream);
+
+        // Tab 1: Post-Move Review & Divergences
+        _tabReview = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
+        _tabReview.AddThemeConstantOverride("separation", (int)(6 * _scale));
+        _body.AddChild(_tabReview);
+        HBoxContainer revTools = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        revTools.AddThemeConstantOverride("separation", (int)(6 * _scale));
+        _tabReview.AddChild(revTools);
+        _kimiReviewBtn = MakeButton(revTools, zh ? "🔍 Kimi 复盘上步分歧" : "🔍 Kimi Review Divergence", Hud.Gold);
+        _kimiReviewBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _kimiReviewBtn.Pressed += () =>
+        {
+            SelectTab(3);
+            KimiReviewRequested?.Invoke(false);
+        };
+        MakeLabel(_tabReview, zh ? "上一步复盘" : "Last Move Review", 12, Hud.Gold, true);
+        _reviewLatestLabel = MakeLabel(_tabReview, zh ? "出手一步后，此处会立即给出评级与实测 Δ胜率 / Δq10。" : "Make a move to see realized ΔP(Win), ΔV, Δq10, and move grade.", 13, Hud.Cream);
+        _tabReview.AddChild(new HSeparator { MouseFilter = Control.MouseFilterEnum.Ignore });
+        MakeLabel(_tabReview, zh ? "本局关键分歧榜" : "Run Key Divergences", 12, Hud.Gold, true);
+        _reviewHistoryLabel = MakeLabel(_tabReview, zh ? "暂无重大分歧，发挥很稳。" : "No major divergences recorded yet.", 12, Hud.Muted);
+
+        // Tab 2: Build & Deck Diagnostics
+        _tabBuild = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
+        _tabBuild.AddThemeConstantOverride("separation", (int)(6 * _scale));
+        _body.AddChild(_tabBuild);
+        _buildLabel = MakeLabel(_tabBuild, "", 13, Hud.Cream);
+
+        // Tab 3: Kimi Grandmaster Coach
+        _tabKimi = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
+        _tabKimi.AddThemeConstantOverride("separation", (int)(6 * _scale));
+        _body.AddChild(_tabKimi);
+        HBoxContainer kimiRow1 = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        kimiRow1.AddThemeConstantOverride("separation", (int)(5 * _scale));
+        _tabKimi.AddChild(kimiRow1);
+        _kimiFastBtn = MakeButton(kimiRow1, zh ? "⚡ Kimi 速解" : "⚡ Fast Coach", Hud.Good);
+        _kimiFastBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _kimiFastBtn.Pressed += () => KimiRequested?.Invoke(false);
+        _kimiDeepBtn = MakeButton(kimiRow1, zh ? "🧠 深度推演" : "🧠 Deep Think", Hud.Gold);
+        _kimiDeepBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _kimiDeepBtn.Pressed += () => KimiRequested?.Invoke(true);
+        HBoxContainer kimiRow2 = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        kimiRow2.AddThemeConstantOverride("separation", (int)(5 * _scale));
+        _tabKimi.AddChild(kimiRow2);
+        _kimiDivBtn = MakeButton(kimiRow2, zh ? "🔍 复盘上步分歧" : "🔍 Review Last Move", Hud.Gold);
+        _kimiDivBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _kimiDivBtn.Pressed += () => KimiReviewRequested?.Invoke(true);
+        Button settingsBtn = MakeButton(kimiRow2, zh ? "⚙ Token (F11)" : "⚙ Token (F11)", Hud.Cream);
+        settingsBtn.Pressed += () => OpenSettingsRequested?.Invoke();
+
+        _kimiStatus = MakeLabel(_tabKimi, "", 12, Hud.Mid);
+        _kimiText = MakeLabel(_tabKimi, zh
+            ? "点击「⚡ Kimi 速解」(~2s) 或「🧠 深度推演」(~5s) 结合全概率分布、反事实 Δ胜率、因果归因与真实卡牌文本生成高阶讲解；不会自动上传或扣费。"
+            : "Click Fast (~2s) or Deep Think (~5s) for grounded grandmaster coaching using all distributions, counterfactuals, causal drivers, and exact card texts.",
+            13, Hud.Muted);
 
         _panel.GuiInput += OnGuiInput;
+        SelectTab(0);
     }
-
-    public Action? OpenSettingsRequested;
 
     public void SetEnabled(bool enabled)
     {
@@ -123,62 +230,201 @@ public sealed class LearningPanel
         if (enabled) FitToViewport();
     }
 
+    public void SetBlindMode(bool blind)
+    {
+        _blindMode = blind;
+        bool zh = Labels.Chinese;
+        _titleLabel.Text = blind
+            ? (zh ? "◎ 高阶学习 · 盲练" : "◎ Coach · Blind Quiz")
+            : (zh ? "◎ 高阶学习" : "◎ Grandmaster Coach");
+        FitToViewport();
+    }
+
     public void Toggle() => SetEnabled(!Visible);
 
     private void ToggleExpanded()
     {
         _expanded = !_expanded;
+        _tabBar.Visible = _expanded;
         _scroll.Visible = _expanded;
-        _actions.Visible = _expanded;
         _summary.Visible = !_expanded;
         _expandButton.Text = Labels.Chinese ? (_expanded ? "收起" : "展开") : (_expanded ? "Close" : "Open");
         FitToViewport();
     }
 
-    public void SetExplanation(string intent, string lesson)
+    public void SelectTab(int index)
     {
-        int firstBreak = intent.IndexOf('\n');
-        string firstLine = firstBreak >= 0 ? intent.Substring(0, firstBreak) : intent;
-        _summary.Text = firstLine + (Labels.Chinese ? "\n点击展开高阶分析" : "\nOpen for expert analysis");
-        _intent.Text = intent;
-        _lesson.Text = lesson;
-        _kimiText.Text = Labels.Chinese
-            ? "局面已更新。需要更细的原因、风险和替代路线时，再点击 Kimi 深入讲解。"
-            : "New decision. Ask Kimi for detailed reasoning, risks, and alternatives when needed.";
-        _status.Text = "";
+        _activeTab = Math.Clamp(index, 0, 3);
+        _tabIntent.Visible = _activeTab == 0;
+        _tabReview.Visible = _activeTab == 1;
+        _tabBuild.Visible = _activeTab == 2;
+        _tabKimi.Visible = _activeTab == 3;
+        for (int i = 0; i < 4; i++)
+        {
+            Color accent = i == _activeTab ? Hud.Good : Hud.GoldDim;
+            _tabButtons[i].AddThemeColorOverride("font_color", accent);
+            StyleBoxFlat st = new StyleBoxFlat
+            {
+                BgColor = i == _activeTab ? new Color(Hud.Good, 0.22f) : new Color(Hud.Gold, 0.06f),
+                BorderColor = new Color(accent, i == _activeTab ? 0.85f : 0.35f),
+            };
+            st.SetBorderWidthAll(1);
+            st.SetCornerRadiusAll((int)(5 * _scale));
+            st.SetContentMarginAll(5 * _scale);
+            _tabButtons[i].AddThemeStyleboxOverride("normal", st);
+        }
         _scroll.ScrollVertical = 0;
         FitToViewport();
     }
 
-    public void SetWaiting()
+    public void SetExplanation(LearningExplanation exp, bool deepPending)
     {
-        _summary.Text = Labels.Chinese ? "等待当前推荐…" : "Waiting for the current recommendation…";
-        _intent.Text = Labels.Chinese ? "等待当前决策的模型推荐…" : "Waiting for the current recommendation…";
-        _lesson.Text = "";
-        _kimiText.Text = "";
-        _status.Text = "";
+        bool zh = Labels.Chinese;
+        if (_blindMode)
+        {
+            _summary.Text = zh
+                ? "盲练模式：先自主决策，出手后自动揭晓评级、Δ胜率与分歧原因（展开可偷看）。"
+                : "Blind Quiz: decide first; grade & ΔP(Win) reveal right after you act (expand to peek).";
+        }
+        else
+        {
+            _summary.Text = exp.CompactHeadline;
+        }
+        _intentLabel.Text = exp.Intent;
+        _buildLabel.Text = exp.Build;
+        if (exp.HasDeepExplain)
+        {
+            _deepBadge.Text = zh
+                ? $"✓ 深度归因已就绪（反事实+因果+注意力 · {exp.ExplainMs:0}ms）"
+                : $"✓ Deep explain ready ({exp.ExplainMs:0}ms)";
+            _deepBadge.AddThemeColorOverride("font_color", Hud.Good);
+        }
+        else if (deepPending)
+        {
+            _deepBadge.Text = zh ? "⟳ 正在计算反事实 Δ胜率 与 因果屏蔽归因…" : "⟳ Computing counterfactuals & causal ablation…";
+            _deepBadge.AddThemeColorOverride("font_color", Hud.Gold);
+        }
+        else
+        {
+            _deepBadge.Text = zh ? "即时全分布已就绪（可点击右侧计算反事实与因果归因）" : "Instant distributions ready (click Deep Explain)";
+            _deepBadge.AddThemeColorOverride("font_color", Hud.Muted);
+        }
+        FitToViewport();
     }
 
-    public void SetKimiBusy()
+    public void SetDecisionChangedResetKimi()
     {
-        _kimiButton.Disabled = true;
-        _status.Text = Labels.Chinese ? "Kimi 正在分析当前公开局面…" : "Kimi is analyzing the public game state…";
+        bool zh = Labels.Chinese;
+        _kimiText.Text = zh
+            ? "局面已更新。点击「⚡ Kimi 速解」或「🧠 深度推演」按需生成讲解。"
+            : "Decision updated. Click Fast Coach or Deep Think on demand.";
+        _kimiStatus.Text = "";
+        _scroll.ScrollVertical = 0;
+    }
+
+    public void SetStepReview(StepReviewEntry latest, IReadOnlyList<StepReviewEntry> keyDivergences)
+    {
+        bool zh = Labels.Chinese;
+        _divergenceCount = keyDivergences.Count;
+        _tabButtons[1].Text = zh ? $"复盘({_divergenceCount})" : $"Review({_divergenceCount})";
+
+        _reviewBanner.Visible = true;
+        _reviewBanner.Text = (zh ? "上步：" : "Last: ") + latest.SummaryLine;
+        Color bannerColor = latest.Grade switch
+        {
+            "top" => Hud.Good,
+            "book" => new Color(0.55f, 0.88f, 0.98f),
+            "inaccuracy" => Hud.Gold,
+            "mistake" => new Color(1.0f, 0.65f, 0.25f),
+            "blunder" => Hud.Bad,
+            _ => Hud.Cream,
+        };
+        _reviewBanner.AddThemeColorOverride("font_color", bannerColor);
+
+        _reviewLatestLabel.Text = latest.DetailText;
+        if (keyDivergences.Count == 0)
+        {
+            _reviewHistoryLabel.Text = zh ? "本局暂无明显分歧，发挥稳健。" : "No key divergences recorded in this run.";
+        }
+        else
+        {
+            StringBuilder sb = new StringBuilder();
+            int start = Math.Max(0, keyDivergences.Count - 8);
+            for (int i = keyDivergences.Count - 1; i >= start; i--)
+            {
+                sb.AppendLine($"• {keyDivergences[i].SummaryLine}");
+            }
+            _reviewHistoryLabel.Text = sb.ToString().TrimEnd();
+        }
+        FitToViewport();
+    }
+
+    public void ClearRunReviews()
+    {
+        bool zh = Labels.Chinese;
+        _divergenceCount = 0;
+        _tabButtons[1].Text = zh ? "复盘(0)" : "Review(0)";
+        _reviewBanner.Visible = false;
+        _reviewBanner.Text = "";
+        _reviewLatestLabel.Text = zh ? "出手一步后，此处会立即给出评级与实测 Δ胜率 / Δq10。" : "Make a move to see realized ΔP(Win), ΔV, Δq10, and move grade.";
+        _reviewHistoryLabel.Text = zh ? "暂无重大分歧。" : "No major divergences yet.";
+    }
+
+    public void SetWaiting()
+    {
+        bool zh = Labels.Chinese;
+        _summary.Text = zh ? "等待当前推荐…" : "Waiting for recommendation…";
+        _intentLabel.Text = zh ? "等待当前决策的模型推荐…" : "Waiting for model recommendation…";
+        _buildLabel.Text = "";
+        _deepBadge.Text = "";
+        _kimiStatus.Text = "";
+    }
+
+    public void SetKimiBusy(bool deep)
+    {
+        bool zh = Labels.Chinese;
+        _kimiFastBtn.Disabled = true;
+        _kimiDeepBtn.Disabled = true;
+        _kimiDivBtn.Disabled = true;
+        _kimiReviewBtn.Disabled = true;
+        _kimiStatus.Text = deep
+            ? (zh ? "🧠 Kimi 深度推演中（结合全分布+反事实+因果归因）…" : "🧠 Kimi deep thinking…")
+            : (zh ? "⚡ Kimi 速解中…" : "⚡ Kimi fast coaching…");
         _kimiText.Text = "";
+        if (!_expanded) ToggleExpanded();
+        SelectTab(3);
+    }
+
+    public void SetKimiStreamProgress(string status, string partialText)
+    {
+        _kimiStatus.Text = status;
+        if (!string.IsNullOrEmpty(partialText))
+        {
+            _kimiText.Text = partialText;
+        }
     }
 
     public void SetKimiResult(string text)
     {
-        _kimiButton.Disabled = false;
-        _status.Text = Labels.Chinese ? "讲解已生成；仅供学习参考。" : "Explanation generated for learning reference.";
+        _kimiFastBtn.Disabled = false;
+        _kimiDeepBtn.Disabled = false;
+        _kimiDivBtn.Disabled = false;
+        _kimiReviewBtn.Disabled = false;
+        _kimiStatus.Text = Labels.Chinese ? "✓ 讲解已生成（基于公开局面与 SpireNet 分布）" : "✓ Coaching generated from public state & SpireNet distributions";
         _kimiText.Text = text;
         FitToViewport();
     }
 
     public void SetKimiError(string text)
     {
-        _kimiButton.Disabled = false;
-        _status.Text = text;
-        _kimiText.Text = Labels.Chinese ? "本地即时讲解仍可正常使用。" : "Local instant explanations remain available.";
+        _kimiFastBtn.Disabled = false;
+        _kimiDeepBtn.Disabled = false;
+        _kimiDivBtn.Disabled = false;
+        _kimiReviewBtn.Disabled = false;
+        _kimiStatus.Text = text;
+        _kimiText.Text = Labels.Chinese ? "本地全分布、反事实与因果归因仍可正常使用。" : "Local distributions, counterfactuals, and causal attribution remain available.";
+        if (!_expanded) ToggleExpanded();
+        SelectTab(3);
     }
 
     private void FitToViewport()
@@ -186,25 +432,31 @@ public sealed class LearningPanel
         Vector2 vp = _panel.GetViewportRect().Size;
         if (vp.X <= 0 || vp.Y <= 0) vp = new Vector2(1920, 1080);
         float width = _expanded
-            ? Math.Clamp(440 * _scale, 340, Math.Min(620 * _scale, vp.X - 32))
-            : Math.Clamp(320 * _scale, 270, Math.Min(390 * _scale, vp.X - 32));
+            ? Math.Clamp(500 * _scale, 380, Math.Min(680 * _scale, vp.X - 32))
+            : Math.Clamp(380 * _scale, 300, Math.Min(480 * _scale, vp.X - 32));
+        float innerW = width - 32 * _scale;
         _panel.CustomMinimumSize = new Vector2(width, 0);
-        _summary.CustomMinimumSize = new Vector2(width - 30 * _scale, 0);
-        _scroll.CustomMinimumSize = _expanded
-            ? new Vector2(width - 30 * _scale, Math.Clamp(vp.Y * 0.30f, 180, 340 * _scale))
-            : Vector2.Zero;
-        foreach (Node node in ((VBoxContainer)_scroll.GetChild(0)).GetChildren())
-        {
-            if (node is Label label) label.CustomMinimumSize = new Vector2(width - 36 * _scale, 0);
-        }
-        float targetHeight = _expanded ? Math.Min(480 * _scale, vp.Y - 48) : 130 * _scale;
+        _summary.CustomMinimumSize = new Vector2(innerW, 0);
+        _reviewBanner.CustomMinimumSize = new Vector2(innerW, 0);
+        _intentLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
+        _reviewLatestLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
+        _reviewHistoryLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
+        _buildLabel.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
+        _kimiText.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
+        _kimiStatus.CustomMinimumSize = new Vector2(innerW - 8 * _scale, 0);
+
+        float scrollH = _expanded ? Math.Clamp(vp.Y * 0.42f, 240, 440 * _scale) : 0;
+        _scroll.CustomMinimumSize = _expanded ? new Vector2(innerW, scrollH) : Vector2.Zero;
+
+        float compactH = (_reviewBanner.Visible ? 155 : 122) * _scale;
+        float targetHeight = _expanded ? Math.Min(scrollH + (_reviewBanner.Visible ? 132 : 104) * _scale, vp.Y - 48) : compactH;
         _panel.Size = new Vector2(width, targetHeight);
-        _root.Position = new Vector2(13 * _scale, 13 * _scale);
-        _root.Size = new Vector2(width - 26 * _scale, targetHeight - 26 * _scale);
+        _root.Position = new Vector2(12 * _scale, 12 * _scale);
+        _root.Size = new Vector2(width - 24 * _scale, targetHeight - 24 * _scale);
         if (!_positioned)
         {
             _positioned = true;
-            _panel.Position = new Vector2(24, Math.Min(300 * _scale, Math.Max(24, vp.Y - _panel.Size.Y - 24)));
+            _panel.Position = new Vector2(24, Math.Min(260 * _scale, Math.Max(24, vp.Y - _panel.Size.Y - 24)));
         }
         Vector2 p = _panel.Position;
         p.X = Math.Clamp(p.X, 0, Math.Max(0, vp.X - _panel.Size.X));
@@ -246,7 +498,7 @@ public sealed class LearningPanel
         StyleBoxFlat normal = new StyleBoxFlat { BgColor = new Color(accent, 0.10f), BorderColor = new Color(accent, 0.48f) };
         normal.SetBorderWidthAll(1);
         normal.SetCornerRadiusAll((int)(5 * _scale));
-        normal.SetContentMarginAll(6 * _scale);
+        normal.SetContentMarginAll(5 * _scale);
         button.AddThemeStyleboxOverride("normal", normal);
         parent.AddChild(button);
         return button;

@@ -34,8 +34,12 @@ public sealed class Config
 
     // ---- Learning Mode & Optional Kimi Explanations ----
     [JsonPropertyName("learning_mode_enabled")] public bool LearningModeEnabled { get; set; } = false;
+    [JsonPropertyName("learning_blind_mode")] public bool LearningBlindMode { get; set; } = false;
+    [JsonPropertyName("learning_auto_explain")] public bool LearningAutoExplain { get; set; } = true;
+    [JsonPropertyName("kimi_base_url")] public string KimiBaseUrl { get; set; } = "";
     [JsonPropertyName("kimi_api_key")] public string KimiApiKey { get; set; } = "";
     [JsonPropertyName("kimi_model")] public string KimiModel { get; set; } = "kimi-k3";
+    [JsonPropertyName("kimi_thinking_mode")] public string KimiThinkingMode { get; set; } = "fast";
 
     // ---- In-Game Highlight & Single-Step Assist ----
     [JsonPropertyName("highlight_enabled")] public bool HighlightEnabled { get; set; } = true;
@@ -80,6 +84,8 @@ public sealed class Config
         ServerPort = ServerPort is >= 1 and <= 65535 ? ServerPort : 47800;
         SelectedModel = string.IsNullOrWhiteSpace(SelectedModel) ? "auto" : SelectedModel.Trim();
         KimiModel = string.IsNullOrWhiteSpace(KimiModel) ? "kimi-k3" : KimiModel.Trim();
+        KimiBaseUrl = (KimiBaseUrl ?? "").Trim().TrimEnd('/');
+        KimiThinkingMode = string.Equals(KimiThinkingMode?.Trim(), "deep", StringComparison.OrdinalIgnoreCase) ? "deep" : "fast";
         LearningKey = string.IsNullOrWhiteSpace(LearningKey) ? "F5" : LearningKey.Trim();
         HudScale = float.IsFinite(HudScale) ? Math.Clamp(HudScale, 0.65f, 1.8f) : 1.0f;
         TopN = Math.Clamp(TopN, 1, 16);
@@ -109,6 +115,9 @@ public sealed class Config
         AssistClickEnabled = d.AssistClickEnabled;
         ShowTopbarWinrate = d.ShowTopbarWinrate;
         LearningModeEnabled = d.LearningModeEnabled;
+        LearningBlindMode = d.LearningBlindMode;
+        LearningAutoExplain = d.LearningAutoExplain;
+        KimiThinkingMode = d.KimiThinkingMode;
         AutoplayAutoRestart = d.AutoplayAutoRestart;
         AutoplayCharacter = d.AutoplayCharacter;
         AutoplayAscension = d.AutoplayAscension;

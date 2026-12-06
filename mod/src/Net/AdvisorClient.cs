@@ -36,6 +36,9 @@ public sealed class AdvisorClient : IDisposable
     private Request? _pending;
     private JsonObject? _reply;
     private long _replySerial;
+    private Request? _pendingExplain;
+    private JsonObject? _explainReply;
+    private long _explainReplySerial;
     private readonly Queue<Request> _controlQueue = new Queue<Request>();
     private readonly Queue<(long Serial, JsonObject Reply)> _controlReplies = new Queue<(long, JsonObject)>();
     private volatile JsonObject? _hello;
@@ -68,6 +71,29 @@ public sealed class AdvisorClient : IDisposable
             _pending = r;
         }
         try { _wake.Set(); } catch (ObjectDisposedException) { }
+    }
+
+    /// <summary>Posts a superseding background deep-explanation request (never delays inference frames).</summary>
+    public void PostExplain(Request r)
+    {
+        if (_stop) return;
+        lock (_lock)
+        {
+            _pendingExplain = r;
+        }
+        try { _wake.Set(); } catch (ObjectDisposedException) { }
+    }
+
+    /// <summary>The newest deep-explanation reply not taken yet, with its decision serial.</summary>
+    public JsonObject? TakeExplainReply(out long serial)
+    {
+        lock (_lock)
+        {
+            JsonObject? r = _explainReply;
+            serial = _explainReplySerial;
+            _explainReply = null;
+            return r;
+        }
     }
 
     /// <summary>Queues a control request (list_models / select_model) that is never superseded by inference frames.</summary>
@@ -159,6 +185,8 @@ public sealed class AdvisorClient : IDisposable
                     {
                         _pending = null;
                         _reply = null;
+                        _pendingExplain = null;
+                        _explainReply = null;
                         _controlQueue.Clear();
                         _controlReplies.Clear();
                     }
@@ -173,18 +201,25 @@ public sealed class AdvisorClient : IDisposable
                     while (!_stop)
                     {
                         Request? r = null;
-                        bool isControl = false;
+                        int kind = 0; // 0 = infer, 1 = control, 2 = explain
                         lock (_lock)
                         {
                             if (_controlQueue.Count > 0)
                             {
                                 r = _controlQueue.Dequeue();
-                                isControl = true;
+                                kind = 1;
                             }
                             else if (_pending != null)
                             {
                                 r = _pending;
                                 _pending = null;
+                                kind = 0;
+                            }
+                            else if (_pendingExplain != null)
+                            {
+                                r = _pendingExplain;
+                                _pendingExplain = null;
+                                kind = 2;
                             }
                         }
                         if (r == null)
@@ -199,9 +234,14 @@ public sealed class AdvisorClient : IDisposable
                         JsonObject reply = Exchange(s, r.Header, r.Frame);
                         lock (_lock)
                         {
-                            if (isControl)
+                            if (kind == 1)
                             {
                                 _controlReplies.Enqueue((r.Serial, reply));
+                            }
+                            else if (kind == 2)
+                            {
+                                _explainReply = reply;
+                                _explainReplySerial = r.Serial;
                             }
                             else
                             {

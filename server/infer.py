@@ -48,6 +48,11 @@ from spire.tokenize import (
 from spire.vocab import Catalog, Vocab, make_synthetic_catalog, make_synthetic_vocab
 from ux_guard import UXGuard, UXGuardDecision
 
+try:
+    import learning_engine as _learning_eng
+except Exception:
+    _learning_eng = None
+
 log = logging.getLogger("advisor_infer")
 
 # Known v0.114.0, v0.113.1, and v0.113.0 hashes (append-only category ids).
@@ -1001,6 +1006,8 @@ class GameTrackers:
     pending_recommended: int | None = None
     last_key: tuple[int, int] | None = None
     last_response: dict[str, Any] | None = None
+    last_frame: Frame | None = None
+    prev_eval: Any = None
 
     def clear(self) -> None:
         if self.history is not None:
@@ -1012,6 +1019,8 @@ class GameTrackers:
         self.pending_recommended = None
         self.last_key = None
         self.last_response = None
+        self.last_frame = None
+        self.prev_eval = None
 
 
 class AdvisorEngine:
@@ -1468,6 +1477,9 @@ class AdvisorEngine:
                 "ux_guard_enabled": self.ux_guard_enabled,
                 "ux_guard_stats": self.ux_guard.stats.as_dict(),
                 "auto_switch_models": self.auto_switch_models,
+                "supports_val_dist": _learning_eng is not None,
+                "supports_explain": _learning_eng is not None,
+                "learning_api_version": 2 if _learning_eng is not None else 0,
                 "auto_switch_error": self.last_auto_switch_error,
                 "available_character_models": {k: p.name for k, p in sorted(self.char_ckpts.items())},
                 "available_models": avail_models,
@@ -1698,6 +1710,7 @@ class AdvisorEngine:
                 }
 
             trackers_reset = False
+            prev_eval_snap = None if peek else state.prev_eval
             if not peek and state.pending_frame is not None:
                 pf = state.pending_frame
                 ps = state.pending_sample
@@ -1806,6 +1819,11 @@ class AdvisorEngine:
                 in_combat = bool(frame.gvals[G.IN_COMBAT])
                 hp_pred: float | None = (
                     _finite_float(float(out["hp_pred"][0].float().cpu()), 0.0) if in_combat else None
+                )
+                val_logits_np = (
+                    out["value_logits"][0].float().cpu().numpy()
+                    if "value_logits" in out
+                    else None
                 )
                 t_inf1 = time.perf_counter_ns()
 
@@ -1953,12 +1971,44 @@ class AdvisorEngine:
                     "reset_flags": int(m.reset_flags),
                 }
 
+                if _learning_eng is not None:
+                    try:
+                        ve_np = (
+                            m.net.val_edges.detach().cpu().numpy()
+                            if getattr(m.net, "val_dist", None) is not None
+                            else None
+                        )
+                        vc_np = (
+                            m.net.val_centers.detach().cpu().numpy()
+                            if getattr(m.net, "val_dist", None) is not None
+                            else None
+                        )
+                        resp["val_dist"] = _learning_eng.extract_val_dist(val_logits_np, ve_np, vc_np, value)
+                        resp["policy_dist"] = _learning_eng.analyze_policy_dist(
+                            frame, actions, entropy, entropy_norm, m.vocab, m.catalog
+                        )
+                        resp["tactical_facts"] = _learning_eng.extract_tactical_facts(
+                            frame, m.vocab, m.catalog, m.removal
+                        )
+                        if not peek and prev_eval_snap is not None and prev_action >= 0:
+                            step_rev = _learning_eng.compute_step_review(prev_eval_snap, frame, resp, prev_action)
+                            if step_rev is not None:
+                                resp["step_review"] = step_rev
+                    except Exception as le:
+                        log.warning("learning analytics skipped (%s: %s)", type(le).__name__, le)
+
                 if not peek:
                     state.pending_frame = frame
                     state.pending_sample = sample
                     state.pending_recommended = ux_res.chosen
                     state.last_key = key
                     state.last_response = resp
+                    state.last_frame = frame
+                    if _learning_eng is not None:
+                        try:
+                            state.prev_eval = _learning_eng.build_prev_eval_snapshot(frame, resp, m.catalog)
+                        except Exception:
+                            state.prev_eval = None
 
                 return resp
             except Exception:
@@ -1973,6 +2023,46 @@ class AdvisorEngine:
                     state.pending_sample = None
                     state.pending_recommended = None
                 raise
+
+    def explain(
+        self,
+        *,
+        req_id: Any,
+        game: str,
+        frame_bytes: bytes = b"",
+        compare_row: int = -1,
+    ) -> dict[str, Any]:
+        """Run on-demand counterfactual evaluation, causal occlusion, and last-layer attention attribution."""
+        if _learning_eng is None:
+            raise RuntimeError("learning_engine module is unavailable")
+        with self.lock:
+            state = self._get_game(game)
+            if frame_bytes:
+                frame = parse_frame(frame_bytes, verify_hashes=False)
+                if not frame.is_obs:
+                    raise ValueError("op 'explain' requires an OBS frame")
+                # Ensure last_response matches or compute peek infer for baseline metadata
+                base_resp = self.infer(req_id=req_id, game=game, frame_bytes=frame_bytes, peek=True)
+            else:
+                if state.last_frame is None or state.last_response is None:
+                    raise ValueError("no cached frame for game; call 'infer' first or attach OBS frame bytes")
+                frame = state.last_frame
+                base_resp = state.last_response
+            m = self.model
+            res = _learning_eng.explain_frame(
+                m,
+                frame,
+                base_resp,
+                m.vocab,
+                m.catalog,
+                _bf16_autocast_enabled(m.device),
+                lambda b, dev: batch_to(b, dev, non_blocking=False),
+                compare_row=int(compare_row),
+                removal_rule=m.removal,
+            )
+            res["id"] = req_id
+            res["op"] = "explain"
+            return res
 
     def handle_request(self, header: Mapping[str, Any], frame_bytes: bytes) -> dict[str, Any]:
         op = header.get("op")
@@ -1991,6 +2081,17 @@ class AdvisorEngine:
                 frame_bytes=frame_bytes,
                 prev_action=header.get("prev_action", -1),
                 peek=header.get("peek", False),
+            )
+        if op == "explain":
+            if "id" not in header:
+                raise ValueError("op 'explain' requires 'id'")
+            if "game" not in header:
+                raise ValueError("op 'explain' requires 'game'")
+            return self.explain(
+                req_id=header["id"],
+                game=header["game"],
+                frame_bytes=frame_bytes,
+                compare_row=int(header.get("compare_row", -1)),
             )
         if op == "list_models":
             if frame_bytes:

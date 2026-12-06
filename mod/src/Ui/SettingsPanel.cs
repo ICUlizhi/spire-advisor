@@ -278,6 +278,12 @@ public sealed class SettingsPanel
         AddTogglePill(toggleRow3, zh ? $"学习模式 ({cfg.LearningKey})" : $"Learning Mode ({cfg.LearningKey})",
             () => _cfg.LearningModeEnabled,
             v => { _cfg.LearningModeEnabled = v; NotifyChanged(immediateSave: true); });
+        AddTogglePill(toggleRow3, zh ? "盲练(出手后复盘)" : "Blind Quiz",
+            () => _cfg.LearningBlindMode,
+            v => { _cfg.LearningBlindMode = v; NotifyChanged(immediateSave: true); });
+        AddTogglePill(toggleRow3, zh ? "自动反事实/因果" : "Auto Deep Explain",
+            () => _cfg.LearningAutoExplain,
+            v => { _cfg.LearningAutoExplain = v; NotifyChanged(immediateSave: true); });
 
         if (_server != null)
         {
@@ -345,20 +351,35 @@ public sealed class SettingsPanel
             },
             idx => idx == 0 ? (zh ? "跟随上局" : "Follow Last") : $"A{idx - 1}");
 
-        AddSectionHeader(body, zh ? "学习模式 / Kimi 深入讲解" : "Learning Mode / Kimi Coaching");
+        AddSectionHeader(body, zh ? "学习模式 / Kimi 高阶教练" : "Learning Mode / Kimi Coach");
+        AddTextRow(body, zh ? "Kimi Base URL" : "Kimi Base URL",
+            () => _cfg.KimiBaseUrl,
+            v => _cfg.KimiBaseUrl = v.TrimEnd('/'),
+            secret: false,
+            placeholder: zh ? "留空默认 Moonshot / ~/.kimi" : "Empty = Moonshot / ~/.kimi");
         AddTextRow(body, zh ? "Kimi API Token" : "Kimi API Token",
             () => _cfg.KimiApiKey,
             v => _cfg.KimiApiKey = v,
             secret: true,
-            placeholder: zh ? "留空则读取 KIMI_API_KEY" : "Empty = use KIMI_API_KEY");
+            placeholder: zh ? "留空读环境变量或 ~/.kimi" : "Empty = env or ~/.kimi");
         AddTextRow(body, zh ? "Kimi 模型" : "Kimi Model",
             () => _cfg.KimiModel,
             v => _cfg.KimiModel = v,
             secret: false,
             placeholder: "kimi-k3");
+        HBoxContainer kimiModeRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        kimiModeRow.AddThemeConstantOverride("separation", (int)(8 * _scale));
+        body.AddChild(kimiModeRow);
+        AddTogglePill(kimiModeRow, zh ? "默认深度推演(思考模式)" : "Default Deep Think",
+            () => string.Equals(_cfg.KimiThinkingMode, "deep", StringComparison.OrdinalIgnoreCase),
+            v => { _cfg.KimiThinkingMode = v ? "deep" : "fast"; NotifyChanged(immediateSave: true); });
+        Learning.KimiEndpoint epCheck = Learning.KimiClient.ResolveEndpoint(_cfg);
+        string epState = epCheck.HasKey
+            ? (zh ? $"当前凭据来源：{epCheck.Source}（已就绪）" : $"Credentials: {epCheck.Source} (ready)")
+            : (zh ? "当前未检测到 Token（仅用本地分布/反事实）" : "No token detected (local analytics still active)");
         Label privacy = MakeLabel(body,
-            zh ? "仅点击学习面板的「Kimi 深入讲解」时发送当前公开局面；Token 优先读取 KIMI_API_KEY / MOONSHOT_API_KEY 环境变量。" : "Public game state is sent only when you click Ask Kimi. KIMI_API_KEY / MOONSHOT_API_KEY take precedence.",
-            12, Hud.Muted);
+            epState + " · " + (zh ? "仅手动点击 Kimi 按钮时发送公开局面，绝不自动扣费。" : "Sent only on manual click; never auto-uploads."),
+            12, epCheck.HasKey ? Hud.Good : Hud.Muted);
         privacy.AutowrapMode = TextServer.AutowrapMode.WordSmart;
         Button getToken = MakeButton(body, zh ? "🌐 打开 Kimi API 控制台" : "🌐 Open Kimi API Console", 12,
             new Color(Hud.Gold, 0.10f), new Color(Hud.Gold, 0.50f), Hud.Gold);

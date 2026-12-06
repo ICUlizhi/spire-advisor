@@ -161,3 +161,16 @@ class AdvisorClient:
         if character is not None:
             hdr["character"] = character
         return self.call(hdr)
+
+    def explain(
+        self,
+        *,
+        req_id: int | str,
+        game: str,
+        frame_bytes: bytes | bytearray | memoryview = b"",
+        compare_row: int = -1,
+    ) -> dict[str, Any]:
+        return self.call(
+            {"op": "explain", "id": req_id, "game": game, "compare_row": int(compare_row)},
+            frame_bytes,
+        )

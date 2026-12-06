@@ -41,7 +41,17 @@ public sealed class AdvisorLoop : IDisposable
     private bool _highlightDown, _toggleDown, _detailDown, _assistDown, _autoplayDown, _settingsDown, _learningDown;
     private string _learningPrompt = "";
     private long _learningRenderedSerial = -1;
+    private long _learningKimiPromptSerial = -1;
     private int _learningRequest;
+    private CancellationTokenSource? _kimiCts;
+    private JsonObject? _explainReply;
+    private long _explainSerial = -1;
+    private long _explainRequestedSerial = -1;
+    private readonly List<string> _prevReviewLabels = new List<string>();
+    private string _prevReviewPrompt = "";
+    private StepReviewEntry? _latestStepReview;
+    private readonly List<StepReviewEntry> _runKeyDivergences = new List<StepReviewEntry>();
+    private int _reviewEpisode = -1;
     private int _seenConnectGen = -1;
     private string _liveModelName = "";
     private string _liveModelFile = "";
@@ -164,7 +174,10 @@ public sealed class AdvisorLoop : IDisposable
         _learning = new LearningPanel(root, cfg.HudScale);
         _learning.CloseRequested = () => SetLearningMode(false);
         _learning.OpenSettingsRequested = () => _settings.Toggle();
-        _learning.KimiRequested = () => _ = ExplainWithKimi();
+        _learning.DeepExplainRequested = () => RequestDeepExplain(force: true);
+        _learning.KimiRequested = deep => _ = ExplainWithKimi(deep, reviewDivergence: false);
+        _learning.KimiReviewRequested = deep => _ = ExplainWithKimi(deep, reviewDivergence: true);
+        _learning.SetBlindMode(cfg.LearningBlindMode);
         _learning.SetEnabled(cfg.LearningModeEnabled);
         _autoPlay.OnAutoPaused = msg =>
         {
@@ -180,9 +193,15 @@ public sealed class AdvisorLoop : IDisposable
             _marks.Enabled = _cfg.HighlightEnabled;
             _topBarWinRate.Enabled = _cfg.ShowTopbarWinrate;
             _topBarWinRate.Sync(IsInSoloRun());
+            _learning.SetBlindMode(_cfg.LearningBlindMode);
             _learning.SetEnabled(_cfg.LearningModeEnabled);
+            _learningRenderedSerial = -1;
             _lastMarked = -1;
             RefreshBackgroundGuard();
+            if (_cfg.LearningModeEnabled && _cfg.LearningAutoExplain)
+            {
+                RequestDeepExplain(force: false);
+            }
             RenderLearning();
             Render();
         };
@@ -205,6 +224,7 @@ public sealed class AdvisorLoop : IDisposable
 
     public void Dispose()
     {
+        try { _kimiCts?.Cancel(); _kimiCts?.Dispose(); } catch { }
         try { _topBarWinRate.Dispose(); } catch { }
         try { _kimi.Dispose(); } catch { }
         try { _client.Dispose(); } catch { }
@@ -249,6 +269,7 @@ public sealed class AdvisorLoop : IDisposable
             CheckReconnect();
             PollControlReplies();
             PollReply();
+            PollExplainReply();
             if (!_client.Connected && _runPwin.HasValue)
             {
                 _runPwin = null;
@@ -800,10 +821,17 @@ public sealed class AdvisorLoop : IDisposable
     {
         _cfg.LearningModeEnabled = enabled;
         _cfg.Save(_configPath);
+        _learning.SetBlindMode(_cfg.LearningBlindMode);
         _learning.SetEnabled(enabled);
         _learningRenderedSerial = -1;
+        _lastMarked = -1;
         _settings.RefreshFromConfig();
+        if (enabled && _cfg.LearningAutoExplain)
+        {
+            RequestDeepExplain(force: false);
+        }
         RenderLearning();
+        Render();
     }
 
     /// <summary>Applies the recommended action of the current decision (only when assist_click_enabled is true).</summary>
@@ -1011,6 +1039,9 @@ public sealed class AdvisorLoop : IDisposable
             return;
         }
         _askedOpen = false;
+        _prevReviewLabels.Clear();
+        _prevReviewLabels.AddRange(_askedLabels);
+        _prevReviewPrompt = _learningPrompt;
         int action = _askedKind == DecisionKind.CardSelect && _askedSelection != null
             ? SelectionStep(now)
             : InputLog.Match(_asked, InputLog.Events);
@@ -1216,12 +1247,89 @@ public sealed class AdvisorLoop : IDisposable
         _serverError = "";
         _shownSerial = serial;
         _reply = reply;
+        _explainReply = null;
+        _explainSerial = -1;
         if (_shownState == ScanState.Ask)
         {
             _askedReply = reply;
         }
+        if (_lastEpisode != _reviewEpisode)
+        {
+            _reviewEpisode = _lastEpisode;
+            _latestStepReview = null;
+            _runKeyDivergences.Clear();
+            _learning.ClearRunReviews();
+        }
+        if (reply["step_review"] is JsonObject stepRev)
+        {
+            StepReviewEntry? rev = LearningCoach.CreateStepReview(stepRev, _prevReviewLabels, _prevReviewPrompt);
+            if (rev != null)
+            {
+                _latestStepReview = rev;
+                if (rev.IsKeyDivergence)
+                {
+                    _runKeyDivergences.Add(rev);
+                    if (_runKeyDivergences.Count > 40)
+                    {
+                        _runKeyDivergences.RemoveAt(0);
+                    }
+                }
+                _learning.SetStepReview(rev, _runKeyDivergences);
+            }
+        }
+        if (_cfg.LearningModeEnabled && _cfg.LearningAutoExplain && _shownState == ScanState.Ask)
+        {
+            RequestDeepExplain(force: false);
+        }
         ConnectionStatus(null);
         Render();
+    }
+
+    private void PollExplainReply()
+    {
+        JsonObject? ex = _client.TakeExplainReply(out long serial);
+        if (ex == null || serial != _serial)
+        {
+            return;
+        }
+        if (ex["ok"]?.GetValue<bool>() != true)
+        {
+            return;
+        }
+        _explainReply = ex;
+        _explainSerial = serial;
+        _learningRenderedSerial = -1;
+        RenderLearning();
+    }
+
+    private void RequestDeepExplain(bool force)
+    {
+        if (!_client.Connected || _shownState != ScanState.Ask || _shownSerial != _serial || _reply == null)
+        {
+            return;
+        }
+        if (!force && _explainRequestedSerial == _serial)
+        {
+            return;
+        }
+        if (_client.Hello?["supports_explain"]?.GetValue<bool>() == false)
+        {
+            return;
+        }
+        _explainRequestedSerial = _serial;
+        Request req = new Request
+        {
+            Serial = _serial,
+            Header = new JsonObject
+            {
+                ["op"] = "explain",
+                ["id"] = _serial,
+                ["game"] = _session + "-" + _lastEpisode,
+            },
+        };
+        _client.PostExplain(req);
+        _learningRenderedSerial = -1;
+        RenderLearning();
     }
 
     private void ConnectionStatus(string? busy)
@@ -1493,6 +1601,25 @@ public sealed class AdvisorLoop : IDisposable
         string footer = Labels.Chinese
             ? $"熵 {Num(reply["entropy"]):0.00} (归一 {Num(reply["entropy_norm"]):0.00}) · 合法动作 {acts.Count} · 步 {_step} · 编码 {_encodeMs:0.0} ms"
             : $"entropy {Num(reply["entropy"]):0.00} (norm {Num(reply["entropy_norm"]):0.00}) · {acts.Count} legal · step {_step} · encode {_encodeMs:0.0} ms";
+        bool blindHide = _cfg.LearningModeEnabled && _cfg.LearningBlindMode && !_autoPlay.Enabled && _shownState == ScanState.Ask;
+        if (blindHide)
+        {
+            List<HudRow> blindRows = new List<HudRow>
+            {
+                new HudRow
+                {
+                    Text = Labels.Chinese ? "◎ 盲练模式：自主决策，出手后揭晓评级与Δ胜率" : "◎ Blind Quiz: act first; grade & ΔP(Win) reveal after",
+                    Prob = 0,
+                    DeltaLogit = 0,
+                    Pending = true,
+                },
+            };
+            _hud.SetRows(blindRows, Array.Empty<HudRow>(), "", footer);
+            _marks.Clear();
+            _ranked.Clear();
+            _lastMarked = -1;
+            return;
+        }
         _hud.SetRows(rows, extra, "", footer);
         MarkOnGameUi(merged);
     }
@@ -1526,34 +1653,94 @@ public sealed class AdvisorLoop : IDisposable
         {
             return;
         }
-        LearningExplanation explanation = LearningCoach.Create(_shownDecision, _shownLabels, reply);
+        JsonObject? ex = _explainSerial == _serial ? _explainReply : null;
+        bool deepPending = ex == null && _explainRequestedSerial == _serial;
+        LearningExplanation explanation = LearningCoach.Create(_shownDecision, _shownLabels, reply, ex);
         _learningPrompt = explanation.Prompt;
-        _learning.SetExplanation(explanation.Intent, explanation.Lesson);
+        if (_learningKimiPromptSerial != _serial)
+        {
+            _learningKimiPromptSerial = _serial;
+            _learning.SetDecisionChangedResetKimi();
+        }
+        _learning.SetExplanation(explanation, deepPending);
         _learningRenderedSerial = _serial;
     }
 
-    private async Task ExplainWithKimi()
+    private async Task ExplainWithKimi(bool deep, bool reviewDivergence)
     {
-        if (!_cfg.LearningModeEnabled || string.IsNullOrEmpty(_learningPrompt))
+        string prompt;
+        if (reviewDivergence)
         {
-            _learning.SetKimiError(Labels.Chinese ? "请等待当前推荐生成后再请求讲解。" : "Wait for the current recommendation first.");
-            return;
+            StepReviewEntry? target = (_latestStepReview != null && !_latestStepReview.Agreed)
+                ? _latestStepReview
+                : (_runKeyDivergences.Count > 0 ? _runKeyDivergences[^1] : _latestStepReview);
+            if (target == null)
+            {
+                _learning.SetKimiError(Labels.Chinese ? "尚无上一步复盘记录：请先执行一步决策后再复盘。" : "No previous move recorded yet.");
+                return;
+            }
+            prompt = LearningCoach.BuildDivergencePrompt(target);
         }
+        else
+        {
+            if (!_cfg.LearningModeEnabled || string.IsNullOrEmpty(_learningPrompt))
+            {
+                _learning.SetKimiError(Labels.Chinese ? "请等待当前推荐生成后再请求讲解。" : "Wait for the current recommendation first.");
+                return;
+            }
+            prompt = _learningPrompt;
+        }
+
         if (!KimiClient.HasApiKey(_cfg))
         {
-            _learning.SetKimiError(Labels.Chinese ? "未配置 Kimi Token：请按 F11 在学习模式设置中填写。" : "No Kimi token: open F11 Learning Mode settings to configure it.");
+            _learning.SetKimiError(Labels.Chinese ? "未配置 Kimi Token：请按 F11 在学习模式设置中填写（或配置 KIMI_API_KEY / ~/.kimi/config.toml）。" : "No Kimi token: open F11 Learning Mode settings or configure KIMI_API_KEY.");
             return;
         }
+
+        try { _kimiCts?.Cancel(); _kimiCts?.Dispose(); } catch { }
+        CancellationTokenSource cts = new CancellationTokenSource();
+        _kimiCts = cts;
         int request = ++_learningRequest;
-        string prompt = _learningPrompt;
-        _learning.SetKimiBusy();
+        _learning.SetKimiBusy(deep);
         try
         {
-            string text = await _kimi.ExplainAsync(_cfg, prompt, CancellationToken.None);
-            if (request == _learningRequest)
+            string text = await _kimi.ExplainAsync(
+                _cfg,
+                prompt,
+                cts.Token,
+                deepOverride: deep,
+                onThinkingChars: chars =>
+                {
+                    Callable.From(() =>
+                    {
+                        if (request == _learningRequest && !cts.IsCancellationRequested)
+                        {
+                            _learning.SetKimiStreamProgress(
+                                Labels.Chinese ? $"🧠 Kimi 深度推演中（已思考 {chars} 字）…" : $"🧠 Kimi thinking ({chars} chars)…",
+                                "");
+                        }
+                    }).CallDeferred();
+                },
+                onStreamContent: partial =>
+                {
+                    Callable.From(() =>
+                    {
+                        if (request == _learningRequest && !cts.IsCancellationRequested)
+                        {
+                            _learning.SetKimiStreamProgress(
+                                Labels.Chinese ? "⚡ Kimi 正在输出讲解…" : "⚡ Streaming coaching…",
+                                partial);
+                        }
+                    }).CallDeferred();
+                });
+            if (request == _learningRequest && !cts.IsCancellationRequested)
             {
                 _learning.SetKimiResult(text);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by a newer coaching request.
         }
         catch (Exception e)
         {
