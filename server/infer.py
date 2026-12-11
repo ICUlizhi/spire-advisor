@@ -46,6 +46,12 @@ from spire.tokenize import (
     history_width,
 )
 from spire.vocab import Catalog, Vocab, make_synthetic_catalog, make_synthetic_vocab
+from multiseat import (
+    SoloProjection,
+    project_multiseat_for_infer,
+    remap_explain_rows,
+    remap_policy_dist_rows,
+)
 from ux_guard import UXGuard, UXGuardDecision
 
 try:
@@ -1004,9 +1010,13 @@ class GameTrackers:
     pending_frame: Frame | None = None
     pending_sample: Sample | None = None
     pending_recommended: int | None = None
+    pending_orig_to_proj: dict[int, int] | None = None
     last_key: tuple[int, int] | None = None
     last_response: dict[str, Any] | None = None
+    last_proj_response: dict[str, Any] | None = None
     last_frame: Frame | None = None
+    last_proj_to_orig: tuple[int, ...] | None = None
+    last_orig_to_proj: dict[int, int] | None = None
     prev_eval: Any = None
 
     def clear(self) -> None:
@@ -1017,9 +1027,13 @@ class GameTrackers:
         self.pending_frame = None
         self.pending_sample = None
         self.pending_recommended = None
+        self.pending_orig_to_proj = None
         self.last_key = None
         self.last_response = None
+        self.last_proj_response = None
         self.last_frame = None
+        self.last_proj_to_orig = None
+        self.last_orig_to_proj = None
         self.prev_eval = None
 
 
@@ -1646,27 +1660,27 @@ class AdvisorEngine:
 
         with self.lock:
             m = self.model
-            frame = parse_frame(frame_bytes)
-            if not frame.is_obs:
-                raise ValueError(f"expected OBS frame (msg_type=1), got msg_type={frame.msg_type}")
-            if frame.elided:
-                raise ValueError(f"elided tables {frame.elided} are not supported on advisor infer")
-            if frame.n_actions <= 0:
-                raise ValueError(f"OBS frame has n_actions={frame.n_actions}, expected > 0")
+            raw_frame = parse_frame(frame_bytes)
+            if not raw_frame.is_obs:
+                raise ValueError(f"expected OBS frame (msg_type=1), got msg_type={raw_frame.msg_type}")
+            if raw_frame.elided:
+                raise ValueError(f"elided tables {raw_frame.elided} are not supported on advisor infer")
+            if raw_frame.n_actions <= 0:
+                raise ValueError(f"OBS frame has n_actions={raw_frame.n_actions}, expected > 0")
 
             # Validate frame vocab hash BEFORE bounds-checked cid lookup & auto-switching.
-            if frame.vocab_hash not in m.accepted_vocab_hashes:
+            if raw_frame.vocab_hash not in m.accepted_vocab_hashes:
                 accepted_hex = ", ".join(sorted(hex32(h) for h in m.accepted_vocab_hashes))
                 raise ValueError(
-                    f"frame VOCAB_HASH {hex32(frame.vocab_hash)} ({frame.vocab_hash}) refused; "
+                    f"frame VOCAB_HASH {hex32(raw_frame.vocab_hash)} ({raw_frame.vocab_hash}) refused; "
                     f"accepted: [{accepted_hex}]"
                 )
 
-            m, frame_char = self._maybe_auto_switch(frame)
-            if frame.vocab_hash not in m.accepted_vocab_hashes:
+            m, frame_char = self._maybe_auto_switch(raw_frame)
+            if raw_frame.vocab_hash not in m.accepted_vocab_hashes:
                 accepted_hex = ", ".join(sorted(hex32(h) for h in m.accepted_vocab_hashes))
                 raise ValueError(
-                    f"frame VOCAB_HASH {hex32(frame.vocab_hash)} ({frame.vocab_hash}) refused; "
+                    f"frame VOCAB_HASH {hex32(raw_frame.vocab_hash)} ({raw_frame.vocab_hash}) refused; "
                     f"accepted: [{accepted_hex}]"
                 )
 
@@ -1675,7 +1689,7 @@ class AdvisorEngine:
             if not char_mismatch:
                 self.last_auto_switch_error = None
 
-            hdr_ntab = int(frame.header[8])  # H.N_TABLES
+            hdr_ntab = int(raw_frame.header[8])  # H.N_TABLES
             if hdr_ntab not in m.allowed_n_tables:
                 return {
                     "ok": False,
@@ -1691,6 +1705,25 @@ class AdvisorEngine:
                     "selected_model": self.selected_model,
                     "auto_switch_error": self.last_auto_switch_error,
                 }
+
+            orig_n_seats = int(raw_frame.n_seats)
+            orig_n_actions = int(raw_frame.n_actions)
+            orig_acting_seat = int(raw_frame.gvals[int(G.ACTING_SEAT)])
+            is_multiseat = orig_n_seats > 1
+            proj: SoloProjection = (
+                project_multiseat_for_infer(raw_frame, vocab=m.vocab)
+                if is_multiseat
+                else SoloProjection(
+                    frame=raw_frame,
+                    proj_to_orig=tuple(range(orig_n_actions)),
+                    orig_to_proj={i: i for i in range(orig_n_actions)},
+                    ally_only_orig=(),
+                )
+            )
+            frame = proj.frame
+            proj_to_orig = proj.proj_to_orig
+            orig_to_proj = proj.orig_to_proj
+            ally_only_orig = proj.ally_only_orig
 
             state = self._get_game(game)
             key = (frame.episode_id, frame.step_id)
@@ -1713,19 +1746,26 @@ class AdvisorEngine:
 
             trackers_reset = False
             prev_eval_snap = None if peek else state.prev_eval
+            prev_eval_proj_to_orig = None if peek else state.last_proj_to_orig
+            prev_proj_action = prev_action
             if not peek and state.pending_frame is not None:
                 pf = state.pending_frame
                 ps = state.pending_sample
                 assert ps is not None
+                prev_proj_action = (
+                    state.pending_orig_to_proj.get(prev_action, -1)
+                    if state.pending_orig_to_proj is not None and prev_action >= 0
+                    else prev_action
+                )
                 valid_prev = (
-                    0 <= prev_action < pf.n_actions
-                    and (state.cycle is None or prev_action not in state.cycle.active_bans)
+                    0 <= prev_proj_action < pf.n_actions
+                    and (state.cycle is None or prev_proj_action not in state.cycle.active_bans)
                 )
                 if valid_prev:
                     if state.history is not None:
-                        state.history.record(pf, ps, prev_action)
+                        state.history.record(pf, ps, prev_proj_action)
                     if state.cycle is not None:
-                        state.cycle.record(pf, prev_action)
+                        state.cycle.record(pf, prev_proj_action)
                 else:
                     if state.history is not None:
                         state.history.clear()
@@ -1737,8 +1777,8 @@ class AdvisorEngine:
                 cur_floor = int(frame.gvals[G.TOTAL_FLOOR])
                 if frame.episode_id != pf.episode_id or cur_floor < pf_floor:
                     self.ux_guard.reset_env(game)
-                elif 0 <= prev_action < pf.n_actions:
-                    self.ux_guard.observe_action(game, pf, prev_action)
+                elif 0 <= prev_proj_action < pf.n_actions:
+                    self.ux_guard.observe_action(game, pf, prev_proj_action)
                 elif (
                     state.pending_recommended is not None
                     and cur_floor == pf_floor
@@ -1752,6 +1792,7 @@ class AdvisorEngine:
                 state.pending_frame = None
                 state.pending_sample = None
                 state.pending_recommended = None
+                state.pending_orig_to_proj = None
 
             t_enc0 = time.perf_counter_ns()
             enc = m.tok.encode_batch([frame], sort=True)
@@ -1869,6 +1910,7 @@ class AdvisorEngine:
                         peek=peek,
                         observe=False,
                         preinfer_fn=_preinfer_card_reward,
+                        allow_poison_lethal=not is_multiseat,
                     )
                 else:
                     ux_res = UXGuardDecision(chosen=orig_action, orig_action=orig_action, event=None)
@@ -1898,20 +1940,20 @@ class AdvisorEngine:
                     entropy_norm = _finite_float(entropy / math.log(n_unbanned), 0.0)
 
                 z_max = _finite_float(float(z_max_f32), 0.0)
-                actions = []
+                proj_actions = []
                 if ux_res.event == "poison_lethal":
                     for row in range(n_act):
                         is_banned = not bool(eff_legal[row])
                         z = _finite_float(float(raw_logits[row]), 0.0)
                         p = 1.0 if row == ux_res.chosen else 0.0
-                        actions.append({
+                        proj_actions.append({
                             "row": row,
                             "prob": p,
                             "logit": z,
                             "delta_logit": _finite_float(float(z - z_max), 0.0),
                             "banned": is_banned,
                         })
-                    actions.sort(
+                    proj_actions.sort(
                         key=lambda item: (
                             item["row"] != ux_res.chosen,
                             item["banned"],
@@ -1925,14 +1967,58 @@ class AdvisorEngine:
                         is_banned = not bool(eff_legal[row])
                         z = _finite_float(float(raw_logits[row]), 0.0)
                         p = 0.0 if is_banned else _finite_float(float(probs[row]), 0.0)
-                        actions.append({
+                        proj_actions.append({
                             "row": row,
                             "prob": p,
                             "logit": z,
                             "delta_logit": _finite_float(float(z - z_max), 0.0),
                             "banned": is_banned,
                         })
-                    actions.sort(key=lambda item: (item["banned"], -item["prob"], -item["logit"], item["row"]))
+                    proj_actions.sort(key=lambda item: (item["banned"], -item["prob"], -item["logit"], item["row"]))
+
+                if proj.has_dropped_actions:
+                    min_z = min((a["logit"] for a in proj_actions), default=0.0)
+                    ally_z = _finite_float(min_z - 10.0, -10.0)
+                    ally_dz = _finite_float(ally_z - z_max, -10.0)
+                    out_actions = [
+                        {**item, "row": proj_to_orig[item["row"]]}
+                        for item in proj_actions
+                    ]
+                    for orig_r in ally_only_orig:
+                        out_actions.append({
+                            "row": orig_r,
+                            "prob": 0.0,
+                            "logit": ally_z,
+                            "delta_logit": ally_dz,
+                            "banned": False,
+                            "ally_only": True,
+                        })
+                    out_actions.sort(
+                        key=lambda item: (
+                            item["banned"],
+                            bool(item.get("ally_only", False)),
+                            -item["prob"],
+                            -item["logit"],
+                            item["row"],
+                        )
+                    )
+                else:
+                    out_actions = proj_actions
+
+                out_banned_rows = [proj_to_orig[r] for r in active_bans if 0 <= r < len(proj_to_orig)]
+                out_rule_row = (
+                    proj_to_orig[rule_row]
+                    if rule_row is not None and 0 <= rule_row < len(proj_to_orig)
+                    else rule_row
+                )
+                out_ux_banned = sorted(
+                    proj_to_orig[r] for r in ux_res.extra_banned if 0 <= r < len(proj_to_orig)
+                )
+                out_ux_orig = (
+                    proj_to_orig[ux_res.orig_action]
+                    if ux_res.event is not None and 0 <= ux_res.orig_action < len(proj_to_orig)
+                    else None
+                )
 
                 resp: dict[str, Any] = {
                     "ok": True,
@@ -1943,21 +2029,21 @@ class AdvisorEngine:
                     "hp_pred": hp_pred,
                     "entropy": entropy,
                     "entropy_norm": entropy_norm,
-                    "n_actions": n_act,
-                    "actions": actions,
+                    "n_actions": orig_n_actions,
+                    "actions": out_actions,
                     "status": {
                         "cycle_banned": bool(cyc_status.banned),
-                        "banned_rows": list(active_bans),
+                        "banned_rows": out_banned_rows,
                         "removal_rule": bool(cyc_status.removal_rule),
-                        "rule_row": rule_row,
+                        "rule_row": out_rule_row,
                         "ux_guard_event": ux_res.event,
                         "ux_guard_reason": ux_res.reason,
-                        "ux_guard_banned_rows": sorted(ux_res.extra_banned),
+                        "ux_guard_banned_rows": out_ux_banned,
                     },
                     "ux_guard_enabled": self.ux_guard_enabled,
                     "ux_guard_event": ux_res.event,
                     "ux_guard_reason": ux_res.reason,
-                    "ux_guard_orig_row": ux_res.orig_action if ux_res.event is not None else None,
+                    "ux_guard_orig_row": out_ux_orig,
                     "trackers_reset": trackers_reset,
                     "infer_ms": (t_inf1 - t_inf0) / 1e6,
                     "encode_ms": (t_enc1 - t_enc0) / 1e6,
@@ -1971,7 +2057,18 @@ class AdvisorEngine:
                     "auto_switch_error": self.last_auto_switch_error,
                     "version": m.version,
                     "reset_flags": int(m.reset_flags),
+                    "n_seats": orig_n_seats,
+                    "acting_seat": orig_acting_seat,
+                    "solo_weights_projected": is_multiseat,
                 }
+
+                proj_resp_for_learn = resp
+                if proj.has_dropped_actions:
+                    proj_resp_for_learn = {
+                        **resp,
+                        "n_actions": n_act,
+                        "actions": proj_actions,
+                    }
 
                 if _learning_eng is not None:
                     try:
@@ -1986,16 +2083,40 @@ class AdvisorEngine:
                             else None
                         )
                         resp["val_dist"] = _learning_eng.extract_val_dist(val_logits_np, ve_np, vc_np, value)
-                        resp["policy_dist"] = _learning_eng.analyze_policy_dist(
-                            frame, actions, entropy, entropy_norm, m.vocab, m.catalog
+                        proj_pd = _learning_eng.analyze_policy_dist(
+                            frame, proj_actions, entropy, entropy_norm, m.vocab, m.catalog
+                        )
+                        resp["policy_dist"] = (
+                            remap_policy_dist_rows(proj_pd, proj_to_orig)
+                            if proj.has_dropped_actions
+                            else proj_pd
                         )
                         resp["tactical_facts"] = _learning_eng.extract_tactical_facts(
                             frame, m.vocab, m.catalog, m.removal
                         )
-                        if not peek and prev_eval_snap is not None and prev_action >= 0:
-                            step_rev = _learning_eng.compute_step_review(prev_eval_snap, frame, resp, prev_action)
+                        if proj.has_dropped_actions:
+                            proj_resp_for_learn["val_dist"] = resp["val_dist"]
+                            proj_resp_for_learn["policy_dist"] = proj_pd
+                            proj_resp_for_learn["tactical_facts"] = resp["tactical_facts"]
+                        if not peek and prev_eval_snap is not None and prev_proj_action >= 0:
+                            step_rev = _learning_eng.compute_step_review(
+                                prev_eval_snap,
+                                frame,
+                                proj_resp_for_learn,
+                                prev_proj_action,
+                                force_stochastic=is_multiseat,
+                            )
                             if step_rev is not None:
+                                if prev_eval_proj_to_orig is not None:
+                                    pa = int(step_rev.get("prev_action", -1))
+                                    pt = int(step_rev.get("prev_top_row", -1))
+                                    if 0 <= pa < len(prev_eval_proj_to_orig):
+                                        step_rev["prev_action"] = prev_eval_proj_to_orig[pa]
+                                    if 0 <= pt < len(prev_eval_proj_to_orig):
+                                        step_rev["prev_top_row"] = prev_eval_proj_to_orig[pt]
                                 resp["step_review"] = step_rev
+                                if proj.has_dropped_actions:
+                                    proj_resp_for_learn["step_review"] = step_rev
                     except Exception as le:
                         log.warning("learning analytics skipped (%s: %s)", type(le).__name__, le)
 
@@ -2003,12 +2124,18 @@ class AdvisorEngine:
                     state.pending_frame = frame
                     state.pending_sample = sample
                     state.pending_recommended = ux_res.chosen
+                    state.pending_orig_to_proj = orig_to_proj if proj.has_dropped_actions else None
                     state.last_key = key
                     state.last_response = resp
+                    state.last_proj_response = proj_resp_for_learn
                     state.last_frame = frame
+                    state.last_proj_to_orig = proj_to_orig if proj.has_dropped_actions else None
+                    state.last_orig_to_proj = orig_to_proj if proj.has_dropped_actions else None
                     if _learning_eng is not None:
                         try:
-                            state.prev_eval = _learning_eng.build_prev_eval_snapshot(frame, resp, m.catalog)
+                            state.prev_eval = _learning_eng.build_prev_eval_snapshot(
+                                frame, proj_resp_for_learn, m.catalog
+                            )
                         except Exception:
                             state.prev_eval = None
 
@@ -2024,6 +2151,7 @@ class AdvisorEngine:
                     state.pending_frame = None
                     state.pending_sample = None
                     state.pending_recommended = None
+                    state.pending_orig_to_proj = None
                 raise
 
     def explain(
@@ -2039,17 +2167,57 @@ class AdvisorEngine:
             raise RuntimeError("learning_engine module is unavailable")
         with self.lock:
             state = self._get_game(game)
+            proj_to_orig: tuple[int, ...] | None = None
+            orig_to_proj: dict[int, int] | None = None
             if frame_bytes:
-                frame = parse_frame(frame_bytes, verify_hashes=False)
-                if not frame.is_obs:
+                raw_ex = parse_frame(frame_bytes, verify_hashes=False)
+                if not raw_ex.is_obs:
                     raise ValueError("op 'explain' requires an OBS frame")
                 # Ensure last_response matches or compute peek infer for baseline metadata
-                base_resp = self.infer(req_id=req_id, game=game, frame_bytes=frame_bytes, peek=True)
+                base_resp_orig = self.infer(req_id=req_id, game=game, frame_bytes=frame_bytes, peek=True)
+                if raw_ex.n_seats > 1:
+                    ex_proj = project_multiseat_for_infer(raw_ex, vocab=self.model.vocab)
+                    frame = ex_proj.frame
+                    if ex_proj.has_dropped_actions:
+                        proj_to_orig = ex_proj.proj_to_orig
+                        orig_to_proj = ex_proj.orig_to_proj
+                        proj_actions = [
+                            {**a, "row": orig_to_proj[a["row"]]}
+                            for a in base_resp_orig.get("actions", [])
+                            if a["row"] in orig_to_proj
+                        ]
+                        base_resp = {
+                            **base_resp_orig,
+                            "n_actions": frame.n_actions,
+                            "actions": proj_actions,
+                        }
+                        if isinstance(base_resp_orig.get("policy_dist"), dict):
+                            base_resp["policy_dist"] = _learning_eng.analyze_policy_dist(
+                                frame,
+                                proj_actions,
+                                float(base_resp_orig.get("entropy", 0.0)),
+                                float(base_resp_orig.get("entropy_norm", 0.0)),
+                                self.model.vocab,
+                                self.model.catalog,
+                            )
+                    else:
+                        base_resp = base_resp_orig
+                else:
+                    frame = raw_ex
+                    base_resp = base_resp_orig
             else:
                 if state.last_frame is None or state.last_response is None:
                     raise ValueError("no cached frame for game; call 'infer' first or attach OBS frame bytes")
                 frame = state.last_frame
-                base_resp = state.last_response
+                base_resp = state.last_proj_response or state.last_response
+                proj_to_orig = state.last_proj_to_orig
+                orig_to_proj = state.last_orig_to_proj
+
+            compare_proj = (
+                orig_to_proj.get(int(compare_row), -1)
+                if orig_to_proj is not None and int(compare_row) >= 0
+                else int(compare_row)
+            )
             m = self.model
             res = _learning_eng.explain_frame(
                 m,
@@ -2059,9 +2227,11 @@ class AdvisorEngine:
                 m.catalog,
                 _bf16_autocast_enabled(m.device),
                 lambda b, dev: batch_to(b, dev, non_blocking=False),
-                compare_row=int(compare_row),
+                compare_row=compare_proj,
                 removal_rule=m.removal,
             )
+            if proj_to_orig is not None:
+                res = remap_explain_rows(res, proj_to_orig)
             res["id"] = req_id
             res["op"] = "explain"
             return res

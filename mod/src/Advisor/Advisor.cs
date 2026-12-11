@@ -225,7 +225,7 @@ public sealed class AdvisorLoop : IDisposable
             _autoPlay.ApplyConfig(_cfg);
             _marks.Enabled = _cfg.HighlightEnabled;
             _topBarWinRate.Enabled = _cfg.ShowTopbarWinrate;
-            _topBarWinRate.Sync(IsInSoloRun());
+            _topBarWinRate.Sync(IsInActiveRun());
             _learning.SetBlindMode(_cfg.LearningBlindMode);
             _learning.SetEnabled(_cfg.LearningModeEnabled);
             _learningRenderedSerial = -1;
@@ -263,7 +263,7 @@ public sealed class AdvisorLoop : IDisposable
         try { _client.Dispose(); } catch { }
     }
 
-    private bool IsInSoloRun()
+    private bool IsInActiveRun()
     {
         RunManager? rm = RunManager.Instance;
         if (rm == null || !rm.IsInProgress)
@@ -271,7 +271,7 @@ public sealed class AdvisorLoop : IDisposable
             return false;
         }
         RunState? state = rm.DebugOnlyGetState();
-        return state != null && state.Players.Count == 1;
+        return state != null && state.Players.Count >= 1;
     }
 
     private void RefreshBackgroundGuard()
@@ -308,7 +308,7 @@ public sealed class AdvisorLoop : IDisposable
                 _runPwin = null;
                 _topBarWinRate.SetWinRate(null);
             }
-            _topBarWinRate.Sync(IsInSoloRun());
+            _topBarWinRate.Sync(IsInActiveRun());
             if (now >= _nextScan)
             {
                 _nextScan = now + _cfg.ScanIntervalMs;
@@ -450,9 +450,10 @@ public sealed class AdvisorLoop : IDisposable
         try
         {
             RunState? run = RunManager.Instance?.DebugOnlyGetState();
-            if (run != null && run.Players.Count == 1 && run.Players[0]?.Character?.Id != null)
+            var me = LocalPlayer.Resolve(run, out _);
+            if (me?.Character?.Id != null)
             {
-                return Labels.NormalizeCharacterId(run.Players[0].Character.Id.Entry);
+                return Labels.NormalizeCharacterId(me.Character.Id.Entry);
             }
         }
         catch { }
@@ -1652,6 +1653,11 @@ public sealed class AdvisorLoop : IDisposable
             string text = row < _shownLabels.Count ? _shownLabels[row] : "#" + row;
             double prob = (double)a["prob"]!, delta = (double)a["delta_logit"]!;
             bool banned = a["banned"]?.GetValue<bool>() == true;
+            bool allyOnly = a["ally_only"]?.GetValue<bool>() == true;
+            if (allyOnly)
+            {
+                text += Labels.Chinese ? " [队友·未估]" : " [ally·unranked]";
+            }
             int k = merged.FindIndex(m => m.row.Text == text && m.row.Banned == banned && Math.Abs(m.row.DeltaLogit - delta) < 1e-5);
             if (k >= 0)
             {
@@ -1946,17 +1952,20 @@ public sealed class AdvisorLoop : IDisposable
     {
         bool zh = Labels.Chinese;
         RunState? run = d.Episode?.Run;
+        string mpBadge = run != null && run.Players.Count > 1
+            ? (zh ? $" · 联机{run.Players.Count}P(单人权重)" : $" · {run.Players.Count}P co-op (solo weights)")
+            : "";
         string floor = run == null ? "" : (zh ? $" · 第{run.CurrentActIndex + 1}幕 {run.TotalFloor}层" : $" · act {run.CurrentActIndex + 1} floor {run.TotalFloor}");
         if (d.Context is CombatContext cc && cc.State != null)
         {
-            var pcs = run?.Players[0].PlayerCombatState;
-            return floor + (zh ? $" · 回合 {cc.State.RoundNumber}" : $" · turn {cc.State.RoundNumber}") + (pcs != null ? (zh ? $" · 能量 {pcs.Energy}" : $" · energy {pcs.Energy}") : "");
+            var pcs = LocalPlayer.ForDecision(d, out _)?.PlayerCombatState;
+            return mpBadge + floor + (zh ? $" · 回合 {cc.State.RoundNumber}" : $" · turn {cc.State.RoundNumber}") + (pcs != null ? (zh ? $" · 能量 {pcs.Energy}" : $" · energy {pcs.Energy}") : "");
         }
         if (d.Context is CardSelectContext sc)
         {
-            return floor + (zh ? $" · 已选 {sc.Picked.Count}/{sc.MaxSelect}" : $" · picked {sc.Picked.Count}/{sc.MaxSelect}");
+            return mpBadge + floor + (zh ? $" · 已选 {sc.Picked.Count}/{sc.MaxSelect}" : $" · picked {sc.Picked.Count}/{sc.MaxSelect}");
         }
-        return floor;
+        return mpBadge + floor;
     }
 
     private static string BusyText(string note) => note switch
@@ -1964,11 +1973,20 @@ public sealed class AdvisorLoop : IDisposable
         "EnemySide" => "敌方回合",
         "ExecutorRunning" or "QueueNotEmpty" or "busy" => "动作执行中",
         "EndingPlayerTurn" => "回合结束中",
+        "ReadyToEndTurn" => "等待队友结束回合",
+        "Dead" => "已阵亡 · 等待队友",
+        "NotInExtraTurn" => "等待队友额外回合",
+        "waiting map votes" => "等待队友投票路线",
+        "waiting event votes" => "等待队友投票事件",
+        "waiting treasure votes" => "等待队友选宝箱遗物",
+        "waiting next act" => "等待队友进入下一幕",
+        "connecting" => "联机同步中",
         "room change" => "切换房间",
         "popup" => "弹窗",
         "paused" => "已暂停",
         "overlay" => "界面打开中",
         "event loading" => "事件加载中",
+        "shop loading" => "商店加载中",
         "rest" => "火堆动画中",
         "card select" => "选牌准备中",
         "card reward" => "卡牌奖励准备中",

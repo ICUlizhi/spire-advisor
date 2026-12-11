@@ -157,7 +157,7 @@ public sealed class AutoPlay
         RunState? observedRun = RunManager.Instance.DebugOnlyGetState();
         if (observedRun != null && observedRun.Players.Count > 0)
         {
-            string? entry = observedRun.Players[0].Character?.Id.Entry;
+            string? entry = LocalPlayer.Resolve(observedRun, out _)?.Character?.Id.Entry;
             if (!string.IsNullOrWhiteSpace(entry))
             {
                 _lastRunCharacter = entry.ToUpperInvariant();
@@ -217,7 +217,8 @@ public sealed class AutoPlay
             _pendingSig = 0;
             _menuSeenMs = -1;
             _openedShopInventory = null;
-            if (!AutoRestart || ReferenceEquals(_handledGameOverRun, run))
+            // Auto-restart only applies to solo runs (never attempt to auto-restart a multiplayer lobby).
+            if (run.Players.Count > 1 || !AutoRestart || ReferenceEquals(_handledGameOverRun, run))
             {
                 return;
             }

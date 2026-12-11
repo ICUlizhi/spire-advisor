@@ -211,7 +211,12 @@ public static class Labels
         Creature c = a.Target.Creature;
         if (c.IsPlayer)
         {
-            return T(" -> 自己", " -> self");
+            if (LocalPlayer.IsMe(c))
+            {
+                return T(" -> 自己", " -> self");
+            }
+            string allyChar = CharacterName(c.Player?.Character?.Id?.Entry);
+            return T(" -> 队友(", " -> ally (") + allyChar + ")";
         }
         string name = c.Name;
         int same = 0, mine = 0;

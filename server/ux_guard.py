@@ -1631,6 +1631,7 @@ class UXGuard:
         peek: bool = False,
         observe: bool = False,
         preinfer_fn: PreInferFn | None = None,
+        allow_poison_lethal: bool = True,
     ) -> UXGuardDecision:
         """Evaluate UX guard rules and return the decision + intervention metadata.
 
@@ -1782,7 +1783,12 @@ class UXGuard:
         # --- Rule 1: Instant EndTurn on guaranteed safe Poison lethal ---
         # Also evaluate after Rule 3 banned DISCARD_POTION in COMBAT so a poison-lethal turn isn't
         # stuck playing a filler card simply because raw argmax was DISCARD_POTION.
-        if event in (None, "pointless_potion_discard") and self.cfg.fix_poison_lethal and kind == int(S.Kind.COMBAT):
+        if (
+            allow_poison_lethal
+            and event in (None, "pointless_potion_discard")
+            and self.cfg.fix_poison_lethal
+            and kind == int(S.Kind.COMBAT)
+        ):
             chosen_verb = int(acts[chosen, int(S.ActionCol.VERB)])
             if chosen_verb in (int(S.Verb.PLAY_CARD), int(S.Verb.DISCARD_POTION)):
                 et = self._is_safe_poison_lethal(frame)

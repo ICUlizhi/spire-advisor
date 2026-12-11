@@ -62,6 +62,7 @@ $requiredBundledFiles = @(
     'server\infer.py',
     'server\learning_engine.py',
     'server\mirror_probe.py',
+    'server\multiseat.py',
     'server\protocol.py',
     'server\ux_guard.py',
     'server\requirements.txt',
@@ -114,7 +115,7 @@ Copy-Item -Path (Join-Path $modDist '*') -Destination (Join-Path $pkgDir 'mod\Sp
 
 # 2. Lean non-broadcast Python inference server (strictly clean source files, zero __pycache__/logs)
 $serverSrc = Join-Path $repoDir 'server'
-foreach ($f in @('advisor_server.py', 'infer.py', 'learning_engine.py', 'mirror_probe.py', 'protocol.py', 'ux_guard.py', 'requirements.txt', 'start_server.ps1', 'start_server.sh')) {
+foreach ($f in @('advisor_server.py', 'infer.py', 'learning_engine.py', 'mirror_probe.py', 'multiseat.py', 'protocol.py', 'ux_guard.py', 'requirements.txt', 'start_server.ps1', 'start_server.sh')) {
     Copy-Item -LiteralPath (Join-Path $serverSrc $f) -Destination (Join-Path $pkgDir "server\$f")
 }
 Get-ChildItem -LiteralPath (Join-Path $serverSrc 'spire') -Filter '*.py' -File | ForEach-Object {
@@ -409,6 +410,7 @@ foreach ($relTop in @(
     'server\infer.py',
     'server\learning_engine.py',
     'server\mirror_probe.py',
+    'server\multiseat.py',
     'server\protocol.py',
     'server\ux_guard.py',
     'server\requirements.txt',

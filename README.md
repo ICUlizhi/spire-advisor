@@ -27,6 +27,7 @@
 - **Watchable Auto-Play (`F10`, OFF by default)**: Human-paced automatic play through the game's normal UI entry points, with configurable delays, hover-tooltip anti-blocking hygiene (never hijacks OS cursor), automatic shop inventory opening before purchases, `CardSelect` anti-stall handling, Fairy-in-a-Bottle / Lizard Tail revival guard, Trial event popup guard, duplicate-card argmax parity, optional `auto_restart` (OFF by default; defaults to `AUTO` / `-1` follow-last-run), and optional `background_keep_alive` while auto-play is active.
 - **UXGuard (ON by default, `--no-ux-guard` to disable)**: Zero-win-rate-loss polish that ends turn immediately on guaranteed safe poison lethal, prevents re-opening skipped card rewards on the same floor, and blocks pointless potion discards across Combat, Map, Rest, Reward, Shop (including protecting potions bought during the current shop visit), and Event (including post-victory `THE_ARCHITECT` and Sozu checks).
 - **Multi-Character Auto Model Switching & Hot-Add**: Place multiple character checkpoints across all 6 roles (Ironclad, Silent, Defect, Regent, Necrobinder, Fool) in `models/` — or drop new `.pt` files in while running — and the server automatically switches models and negotiates `reset_flags` (`795` / `6939` / `16775963` / `33553179` / `67107611` / `134216475`) when you start a run (or pin one via `F11` Settings / `--model` / `--ckpt`).
+- **Multiplayer Co-op Inference (2–4P, Solo-Weight Projection)**: Advises the local player's seat across all co-op screens (Combat, Map votes, Shared/Unshared Events, Rest, Shop, Rewards, CardReward, Treasure relic votes, Bundle, Crystal Sphere) using strict fair-play `SEAT` view (`ViewMode=1`, never peeks teammates' private hands) and ego-centric solo projection ([multiseat.py](server/multiseat.py)) onto solo-trained SpireNet weights. Automatically switches models for the local seat's character, keeps Top-Bar live win-rate & Learning Mode working, disables single-seat `poison_lethal` auto-end-turn override in co-op, and tags ally-only targets (`[队友·未估]` / `[ally·unranked]`) transparently.
 - **Fair-Play & Safe**: Uses the exact public observation encoder (`mod/HostSrc/`) — never reads draw order, RNG seeds, or unrevealed rooms; never mutates game rules or save files.
 
 ---
@@ -45,6 +46,7 @@ spire-advisor/
 │   ├── infer.py             # Checkpoint loader, CycleBan + PublicHistory, SpireNet forward, UXGuard v6
 │   ├── learning_engine.py   # HL-Gauss val_dist, dedup policy_dist, fused CF + causal ablation, step review
 │   ├── mirror_probe.py      # Pure-stdlib parallel PyPI/PyTorch mirror speed probe & SHA-256 wheel verifier
+│   ├── multiseat.py         # 2-4P co-op ego-centric solo-weight OBS frame projection & row remapping
 │   ├── protocol.py          # Length-prefixed TCP wire protocol
 │   ├── ux_guard.py          # UXGuard v6 zero-loss inference polish
 │   ├── spire/               # Pure-Python SpireNet, Tokenizer, Wave3Ult (Calc5/Calc6/MacroObs/CombatTacticalV2/PileForecast/CrystalMechV2/OrbControlV1) & legacy modules
@@ -199,6 +201,7 @@ process_frame ─► Scanner (Combat/Rewards/Map/Shop/
 ```powershell
 python -B server\tests\test_server.py
 python -B server\tests\test_learning_engine.py
+python -B server\tests\test_multiseat.py
 ```
 
 Tests bind an ephemeral localhost port (`0`), run self-contained synthetic `SpireNet` TCP protocol checks (`hello`, `infer`, caching, `CycleBan`, error recovery, `reset`), and validate UXGuard rules against the real v0.114.0 `vocab/vocab.json`.

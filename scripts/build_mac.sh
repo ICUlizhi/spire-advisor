@@ -98,7 +98,7 @@ done
 for vf in vocab.json catalog.json removal-ratings.json; do
     cp -f "$REPO_DIR/vocab/v01131/$vf" "$DIST/vocab/v01131/$vf"
 done
-for sf in advisor_server.py infer.py learning_engine.py mirror_probe.py protocol.py ux_guard.py requirements.txt start_server.ps1 start_server.sh; do
+for sf in advisor_server.py infer.py learning_engine.py mirror_probe.py multiseat.py protocol.py ux_guard.py requirements.txt start_server.ps1 start_server.sh; do
     cp -f "$REPO_DIR/server/$sf" "$DIST/server/$sf"
 done
 chmod +x "$DIST/server/start_server.sh"

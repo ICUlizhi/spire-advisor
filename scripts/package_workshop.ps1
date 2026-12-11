@@ -63,6 +63,7 @@ $requiredDistFiles = @(
     'server\infer.py',
     'server\learning_engine.py',
     'server\mirror_probe.py',
+    'server\multiseat.py',
     'server\protocol.py',
     'server\ux_guard.py',
     'server\requirements.txt',

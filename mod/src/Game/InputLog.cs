@@ -17,6 +17,7 @@ using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Runs;
+using SpireAdvisor.Decisions;
 using SpireHost.Driver;
 
 namespace SpireAdvisor.Game;
@@ -100,16 +101,28 @@ public static class InputLog
         switch (action)
         {
             case PlayCardAction pc:
-                Add(Verb.PlayCard, pc.NetCombatCard.ToCardModel(), pc.Target);
+                if (LocalPlayer.IsMe(pc.Player))
+                {
+                    Add(Verb.PlayCard, pc.NetCombatCard.ToCardModel(), pc.Target);
+                }
                 break;
             case UsePotionAction up:
-                Add(Verb.UsePotion, up.Player, up.Player.Creature.CombatState?.GetCreature(up.TargetId), (int)up.PotionIndex);
+                if (LocalPlayer.IsMe(up.Player))
+                {
+                    Add(Verb.UsePotion, up.Player, up.Player.Creature.CombatState?.GetCreature(up.TargetId), (int)up.PotionIndex);
+                }
                 break;
             case DiscardPotionGameAction dp:
-                Add(Verb.DiscardPotion, dp._player, null, (int)dp._potionSlotIndex);
+                if (LocalPlayer.IsMe(dp._player))
+                {
+                    Add(Verb.DiscardPotion, dp._player, null, (int)dp._potionSlotIndex);
+                }
                 break;
-            case EndPlayerTurnAction:
-                Add(Verb.EndTurn, null);
+            case EndPlayerTurnAction et:
+                if (LocalPlayer.IsMe(et._player))
+                {
+                    Add(Verb.EndTurn, null);
+                }
                 break;
         }
     }

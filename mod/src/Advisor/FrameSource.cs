@@ -154,6 +154,19 @@ public sealed class FrameSource
             Encoder.Options.KnownDrawPositions = false;
             d.Episode?.DrawKnowledge.Clear();
         }
+        int nSeats = d.Episode?.Run?.Players.Count ?? 1;
+        if (nSeats > 1 && d.ActingSeat >= 0 && d.ActingSeat < nSeats)
+        {
+            // Strict fair-play in multiplayer: SEAT view only encodes the local player's private piles
+            // and computes intents/calc for the local acting seat (avoiding reading teammates' private hands).
+            Encoder.Options.ViewMode = 1;
+            Encoder.Options.ViewSeat = d.ActingSeat;
+        }
+        else
+        {
+            Encoder.Options.ViewMode = 0;
+            Encoder.Options.ViewSeat = -1;
+        }
         Encoder.EncodeDecision(d, episodeId, stepId, autoSteps);
         return Encoder.Payload.ToArray();
     }

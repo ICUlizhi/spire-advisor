@@ -66,11 +66,11 @@ public sealed class TopBarWinRate : IDisposable
     /// Ensures the node is attached to the active run's <see cref="NTopBar"/> immediately to the left of
     /// <see cref="NTopBar.Timer"/>, and keeps visibility &amp; text synchronized. Safe to call every frame.
     /// </summary>
-    public void Sync(bool inSoloRun)
+    public void Sync(bool inActiveRun)
     {
         try
         {
-            NTopBar? topBar = inSoloRun ? NRun.Instance?.GlobalUi?.TopBar : null;
+            NTopBar? topBar = inActiveRun ? NRun.Instance?.GlobalUi?.TopBar : null;
             if (topBar == null || !GodotObject.IsInstanceValid(topBar))
             {
                 if (_root != null && GodotObject.IsInstanceValid(_root))
