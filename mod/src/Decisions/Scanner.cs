@@ -60,6 +60,9 @@ public sealed class ScanResult
 
     /// <summary>Auto: a click the real UI needs and the host does not have (it is not counted as a host auto step).</summary>
     public bool UiOnly;
+
+    /// <summary>Map peek: player pressed M to view the map while an uncompleted room/reward UI sits underneath.</summary>
+    public bool MapPeek;
 }
 
 /// <summary>
@@ -102,7 +105,55 @@ public sealed class Scanner
         _result.Decision = _d;
     }
 
-    public RunContext? EnsureRunContext()
+    private static readonly Dictionary<Type, bool> s_modifiesGoldCache = new Dictionary<Type, bool>();
+
+    private static bool RelicModifiesGoldGained(RelicModel relic)
+    {
+        Type t = relic.GetType();
+        if (s_modifiesGoldCache.TryGetValue(t, out bool cached))
+        {
+            return cached;
+        }
+        System.Reflection.MethodInfo? m1 = t.GetMethod(nameof(AbstractModel.ModifyGoldGained));
+        System.Reflection.MethodInfo? m2 = t.GetMethod(nameof(AbstractModel.AfterGoldGained));
+        bool modifies = (m1 != null && m1.DeclaringType != typeof(AbstractModel) && m1.DeclaringType != typeof(RelicModel))
+            || (m2 != null && m2.DeclaringType != typeof(AbstractModel) && m2.DeclaringType != typeof(RelicModel));
+        s_modifiesGoldCache[t] = modifies;
+        return modifies;
+    }
+
+    private bool DeferAutoGoldFor(Decision d)
+    {
+        if (d.Kind != DecisionKind.Reward)
+        {
+            return false;
+        }
+        // Issue #5: if acting player owns Ectoplasm (blocks all gold gain), no need to defer AutoGold.
+        RunState? run = d.Episode?.Run;
+        if (run != null && d.ActingSeat >= 0 && d.ActingSeat < run.Players.Count)
+        {
+            IReadOnlyList<RelicModel> rels = run.Players[d.ActingSeat].Relics;
+            for (int r = 0; r < rels.Count; r++)
+            {
+                if (string.Equals(rels[r].Id.Entry, "ECTOPLASM", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+        }
+        List<LegalAction> actions = d.Actions;
+        for (int i = 0; i < actions.Count; i++)
+        {
+            GameRef src = actions[i].Source;
+            if (src.Kind == RefKind.Reward && src.Reward is RelicReward rr && rr.Relic != null && RelicModifiesGoldGained(rr.Relic))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public RunContext? EnsureRunContext(bool fromHook = false)
     {
         RunState? run = RunManager.Instance?.DebugOnlyGetState();
         if (run == null)
@@ -115,8 +166,12 @@ public sealed class Scanner
             Context = new RunContext(run, Counters);
             Episode++;
             _selection = null;
-            SelectionCapture.Clear();
-            DrawKnowledgeTracker.ResetTransientState();
+            SelectionCapture.PruneForRun(run);
+            AsyncActivityTracker.Clear();
+            if (!fromHook)
+            {
+                DrawKnowledgeTracker.ResetTransientState();
+            }
         }
         return Context;
     }
@@ -127,6 +182,7 @@ public sealed class Scanner
         r.AutoIndex = -1;
         r.Selection = null;
         r.UiOnly = false;
+        r.MapPeek = false;
         r.Note = "";
         RunManager rm = RunManager.Instance;
         RunState? run = rm.DebugOnlyGetState();
@@ -136,6 +192,10 @@ public sealed class Scanner
             {
                 _run = null;
                 Context = null;
+                _selection = null;
+                SelectionCapture.PruneForRun(null);
+                AsyncActivityTracker.Clear();
+                DrawKnowledgeTracker.ResetTransientState();
             }
             else
             {
@@ -223,13 +283,16 @@ public sealed class Scanner
             r.Note = "no legal action";
             return r;
         }
-        for (int i = 0; i < d.Actions.Count; i++)
+        if (!DeferAutoGoldFor(d))
         {
-            if ((d.Actions[i].Flags & ActionFlags.AutoGold) != 0)
+            for (int i = 0; i < d.Actions.Count; i++)
             {
-                r.State = ScanState.Auto;
-                r.AutoIndex = i;
-                return r;
+                if ((d.Actions[i].Flags & ActionFlags.AutoGold) != 0)
+                {
+                    r.State = ScanState.Auto;
+                    r.AutoIndex = i;
+                    return r;
+                }
             }
         }
         if (d.Actions.Count == 1)
@@ -291,6 +354,11 @@ public sealed class Scanner
             case NCardRewardSelectionScreen crs:
                 return CardRewardDecision(crs, top, r);
             case NChooseABundleSelectionScreen bs:
+                if (bs._completionSource == null || bs._completionSource.Task.IsCompleted || !Quiet(rm))
+                {
+                    r.Note = "bundle";
+                    return false;
+                }
                 RoomDecisions.Bundle(me, bs._bundles, bs._canSkip, _bundle, _d);
                 return true;
             case NCrystalSphereScreen cs when cs._entity.DivinationCount > 0:
@@ -303,7 +371,7 @@ public sealed class Scanner
                 return true;
         }
 
-        // the map (it opens on top of a finished terminal reward screen)
+        // the map (it opens on top of a finished terminal reward screen, or when player presses M to peek)
         NMapScreen? map = NMapScreen.Instance;
         if (map != null && map.IsOpen && map.IsTravelEnabled)
         {
@@ -312,6 +380,7 @@ public sealed class Scanner
                 r.Note = "busy";
                 return false;
             }
+            r.MapPeek = top is NRewardsScreen mapRw && !rm.RewardsSetSynchronizer.IsRewardsSetCompleted(mapRw._rewardsSet);
             return RoomDecisions.Map(run, _map, _d);
         }
 
@@ -319,7 +388,7 @@ public sealed class Scanner
         {
             RewardsSet set = rw._rewardsSet;
             bool completed = rm.RewardsSetSynchronizer.IsRewardsSetCompleted(set);
-            if ((completed && !rw._isTerminal) || !Quiet(rm))
+            if ((completed && !rw._isTerminal) || !Quiet(rm) || AsyncActivityTracker.HasPendingRewardInSet(set))
             {
                 r.Note = "rewards";
                 return false;
@@ -383,6 +452,11 @@ public sealed class Scanner
             }
             if (model is FakeMerchant fm && !fm.StartedFight)
             {
+                if (fm.Inventory == null || fm.Inventory._purchaseInFlight)
+                {
+                    r.Note = "fake merchant";
+                    return false;
+                }
                 RoomDecisions.FakeMerchantShop(fm, _shop, _d);
                 return true;
             }
@@ -508,6 +582,11 @@ public sealed class Scanner
         }
         if (node._proceedButtonState == NTreasureRoom.ProceedButtonState.Proceed)
         {
+            if (AsyncActivityTracker.HasPendingRelicObtain())
+            {
+                r.Note = "relic obtain";
+                return false;
+            }
             RoomDecisions.Treasure(room, TreasurePhase.Relic, Array.Empty<RelicModel>(), true, _treasure, _d);
             return true;
         }

@@ -19,7 +19,7 @@ param(
     [string]$ModelibDll = "",
     [ValidateSet("zh", "en", "both")][string]$DescriptionLang = "zh",
     [ValidateSet("unchanged", "private", "friends_only", "public", "unlisted")][string]$Visibility = "unchanged",
-    [string]$ChangeNote = "v1.6.2: Initial release of standalone Modelib.SpireNet adapter plugin & 6-role Play/Advise model package for Modelib >= 0.10.0 (STS2 v0.114.0)."
+    [string]$ChangeNote = "v1.6.3: Enable Calc5 (67107611) & Calc6/Calc6r4 (134216475) reset_flags, fix ShrinkPower cache / English LocText baseline / FromDeck source attribution / Stratagem AfterShuffle, port Pandora's Box RNG-safe ref IEnumerable guards, fix UiConfirmOnly cancel loop, headless CardReward/Bundle translation, FoulPotion/WinHistory, and runner poison_lethal / advise leak / reset_flags_mismatch cache bugs."
 )
 
 $ErrorActionPreference = 'Stop'

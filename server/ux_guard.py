@@ -41,7 +41,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
 import numpy as np
 
@@ -88,6 +88,7 @@ UNSAFE_PLAYER_POWERS = frozenset({
     "QUIETUS", "QUIETUS_POWER",
     "UNDERWORLD", "UNDERWORLD_POWER",
     "GRAVITY", "GRAVITY_POWER",
+    "THE_GAMBIT", "THE_GAMBIT_POWER",
 })
 
 END_TURN_DAMAGE_CARDS = frozenset({
@@ -99,12 +100,14 @@ META_OR_HEAL_CARDS = frozenset({
     "SPOILS_MAP", "SPUR", "THE_HUNT", "WISH", "BANDAGE_UP", "BITE", "REAPER",
     "SELF_REPAIR", "LESSON_LEARNED", "RITUAL_DAGGER", "THE_SCYTHE",
     "BRIGHTEST_FLAME", "PROTECTOR", "SACRIFICE",
+    "SHOW_OFF", "GOOPY", "MAD_SCIENCE", "FORBIDDEN_GRIMOIRE", "ROYALTIES",
 })
 
 COUNTER_OR_HEAL_RELICS = frozenset({
     "BOOK_OF_FIVE_RINGS", "NUNCHAKU", "PEN_NIB", "IRON_CLUB", "TUNING_FORK",
     "BYRDPIP", "PAELS_LEGION", "RAZOR_TOOTH", "JOSS_PAPER", "INK_BOTTLE",
-    "SUNDIAL", "HAPPY_FLOWER", "INCENSE_BURNER", "BIRD_FACED_URN",
+    "SUNDIAL", "HAPPY_FLOWER", "FAKE_HAPPY_FLOWER", "INCENSE_BURNER",
+    "BIRD_FACED_URN", "PENDULUM", "POLLINOUS_CORE", "GALACTIC_DUST",
 })
 
 # Post-victory events (AbstractRoom.IsVictoryRoom in sts2.dll v0.114.0)
@@ -150,6 +153,27 @@ REWARD_RELIC_BEFORE_CARD_RELICS = frozenset({
     "TOXIC_EGG",
     "FROZEN_EGG",
     "FRESNEL_LENS",
+    "LAVA_LAMP",
+    "WING_CHARM",
+})
+
+# Relics whose OnRelicObtained / TryModifyCardRewardOptions(Late) / TryModifyCardRewardAlternatives
+# hooks mutate already-generated CardReward offers or alternatives in-place on the same Rewards screen.
+# Whenever any of these is newly acquired after a CardReward was skipped and cached, the cached
+# CardReward frame is stale (cards, upgrades, enchantments, or alternatives changed) and must be
+# invalidated rather than replayed for pre-inference.
+CARD_REWARD_MUTATING_RELICS = frozenset({
+    "MOLTEN_EGG",
+    "TOXIC_EGG",
+    "FROZEN_EGG",
+    "FRESNEL_LENS",
+    "GLITTER",
+    "SILKEN_TRESS",
+    "WING_CHARM",
+    "SILVER_CRUCIBLE",
+    "LAVA_LAMP",
+    "LASTING_CANDY",
+    "PAELS_WING",
 })
 
 # Relics whose gold-gain hooks trigger on Gold rewards (must be claimed before claiming Gold,
@@ -198,10 +222,293 @@ def _fnv1a32_bytes(data: bytes | bytearray | memoryview) -> int:
     return h
 
 
-def build_card_reward_preinfer_frame(rew_frame: Any, cr_frame: Any, S: Any) -> Any | None:
+def _extract_reward_type_ids(vocab: Any) -> dict[str, int] | None:
+    if vocab is None:
+        return None
+    cats = getattr(vocab, "categories", None)
+    if cats is None:
+        return None
+    rt_cat = cats.get("enum:RewardType")
+    if rt_cat is None:
+        return None
+    out: dict[str, int] = {}
+    for name, idx_val in rt_cat.index.items():
+        low = str(name).lower()
+        if low == "card":
+            out["card"] = int(idx_val)
+        elif low == "specialcard":
+            out["special_card"] = int(idx_val)
+        elif low == "potion":
+            out["potion"] = int(idx_val)
+        elif low == "relic":
+            out["relic"] = int(idx_val)
+        elif low == "gold":
+            out["gold"] = int(idx_val)
+    return out or None
+
+
+def _rebuild_pub_parent_menu(
+    rew_frame: Any,
+    cr_frame: Any,
+    S: Any,
+    nc: int,
+    reward_type_ids: Mapping[str, int] | None,
+) -> np.ndarray:
+    """Rebuild Table 26 (PUB_PARENT_MENU) for a pre-inference CARD_REWARD frame.
+
+    Matches C# ``ObsEncoder.PublicV2.EncodePubParentMenu`` + ``FrameWriter.ComparePubParentMenu``:
+      - Non-REWARD outer parent entries (e.g. Shop shelf behind Orrery, Rest options behind
+        DreamCatcher/TinyMailbox) are preserved from ``cr_frame.pub_parent_menu``, with Shop
+        AFFORDABLE / ShopPotion ENABLED flags refreshed against ``rew_frame``.
+      - All ``PARENT_KIND == Kind.REWARD`` entries are rebuilt live from ``rew_frame``'s current
+        unclaimed ``OptionKind.REWARD_ITEM`` rows (when ``reward_type_ids`` is available), or
+        filtered against ``rew_frame``'s live ``REWARD_ITEM`` slot positions as a fallback when
+        no vocab/reward_type_ids was supplied.
+      - Rows are sorted strictly ascending by ``(PARENT_KIND, ITEM_KIND, SLOT_POS, VOCAB_CAT,
+        VOCAB_ID, PRICE, AMOUNT)``, deduplicated by key, and capped at ``PUB_PARENT_MENU_MAX_ROWS``.
+    """
+    def _tbl(frame: Any, tid: int) -> np.ndarray:
+        t = frame.tables[tid]
+        if t is None:
+            return np.zeros((0, int(S.N_COLS[tid])), dtype=np.int32)
+        return np.asarray(t, dtype=np.int32)
+
+    acting_seat = int(rew_frame.gvals[int(S.G.ACTING_SEAT)])
+    if acting_seat < 0:
+        acting_seat = 0
+
+    rew_seats = _tbl(rew_frame, int(S.Table.SEATS))
+    rew_opts = _tbl(rew_frame, int(S.Table.OPTIONS))
+    rew_relics = _tbl(rew_frame, int(S.Table.RELICS))
+    rew_potions = _tbl(rew_frame, int(S.Table.POTIONS))
+    rew_refs = _tbl(rew_frame, int(S.Table.REFS))
+
+    cur_gold: int | None = None
+    seat_has_open_pot: bool | None = None
+    if len(rew_seats) > 0:
+        srow = None
+        for si in range(len(rew_seats)):
+            if int(rew_seats[si, int(S.SeatCol.SEAT)]) == acting_seat:
+                srow = rew_seats[si]
+                break
+        if srow is None:
+            srow = rew_seats[min(acting_seat, len(rew_seats) - 1)]
+        cur_gold = int(srow[int(S.SeatCol.GOLD)])
+        pot_slots = int(srow[int(S.SeatCol.POTION_SLOTS)])
+        if pot_slots > 0:
+            owned_zone = int(S.ItemZone.OWNED)
+            owned_pots = sum(
+                1
+                for pi in range(len(rew_potions))
+                if int(rew_potions[pi, int(S.PotionCol.ZONE)]) == owned_zone
+                and int(rew_potions[pi, int(S.PotionCol.SEAT)]) == acting_seat
+            )
+            seat_has_open_pot = owned_pots < pot_slots
+
+    rew_kind_int = int(S.Kind.REWARD)
+    shop_kind_int = int(S.Kind.SHOP)
+    rew_item_kind = int(S.OptionKind.REWARD_ITEM)
+    locked_flag = int(S.OptionFlag.LOCKED)
+    fl_pending = int(S.PubParentMenuFlag.PENDING)
+    fl_enabled = int(S.PubParentMenuFlag.ENABLED)
+    fl_affordable = int(S.PubParentMenuFlag.AFFORDABLE)
+
+    ppm_rows: list[np.ndarray] = []
+
+    # 1. Preserve non-REWARD outer parent menu rows (e.g. Shop behind Orrery) from cr_frame
+    cr_ppm = getattr(cr_frame, "pub_parent_menu", None)
+    if cr_ppm is not None and len(cr_ppm) > 0:
+        for i in range(len(cr_ppm)):
+            if int(cr_ppm[i, int(S.PubParentMenuCol.PARENT_KIND)]) == rew_kind_int:
+                continue
+            row = np.asarray(cr_ppm[i], dtype=np.int32).copy()
+            if int(row[int(S.PubParentMenuCol.PARENT_KIND)]) == shop_kind_int:
+                price = int(row[int(S.PubParentMenuCol.PRICE)])
+                if cur_gold is not None and price >= 0:
+                    fl = int(row[int(S.PubParentMenuCol.FLAGS)])
+                    if cur_gold >= price:
+                        fl |= fl_affordable
+                    else:
+                        fl &= ~fl_affordable
+                    row[int(S.PubParentMenuCol.FLAGS)] = fl
+                if (
+                    int(row[int(S.PubParentMenuCol.ITEM_KIND)]) == int(S.PubParentMenuItemKind.SHOP_POTION)
+                    and seat_has_open_pot is not None
+                ):
+                    fl = int(row[int(S.PubParentMenuCol.FLAGS)])
+                    if seat_has_open_pot:
+                        fl |= fl_enabled
+                    else:
+                        fl &= ~fl_enabled
+                    row[int(S.PubParentMenuCol.FLAGS)] = fl
+            ppm_rows.append(row)
+
+    # 2. Rebuild live Kind.REWARD parent rows from rew_frame
+    if reward_type_ids is not None:
+        rid_card = int(reward_type_ids.get("card", -1))
+        rid_spec = int(reward_type_ids.get("special_card", -1))
+        rid_relic = int(reward_type_ids.get("relic", -1))
+        rid_potion = int(reward_type_ids.get("potion", -1))
+        rid_gold = int(reward_type_ids.get("gold", -1))
+        t_rel = int(S.Table.RELICS)
+        t_pot = int(S.Table.POTIONS)
+        ref_cat_rel = int(S.RefCategory.RELIC)
+        ref_cat_pot = int(S.RefCategory.POTION)
+        for oi in range(len(rew_opts)):
+            if int(rew_opts[oi, int(S.OptionCol.KIND)]) != rew_item_kind:
+                continue
+            if int(rew_opts[oi, int(S.OptionCol.SEAT)]) != acting_seat:
+                continue
+            slot_pos = max(0, min(63, int(rew_opts[oi, int(S.OptionCol.POS)])))
+            rk = int(rew_opts[oi, int(S.OptionCol.KEY_ID)])
+            if rid_relic >= 0 and rk == rid_relic:
+                vid = 0
+                rt = int(rew_opts[oi, int(S.OptionCol.REF_TABLE)])
+                rr = int(rew_opts[oi, int(S.OptionCol.REF_ROW)])
+                if rt == t_rel and 0 <= rr < len(rew_relics):
+                    vid = int(rew_relics[rr, int(S.RelicCol.RELIC_ID)])
+                elif len(rew_refs) > 0:
+                    roff = int(rew_opts[oi, int(S.OptionCol.REF_OFF)])
+                    rcnt = int(rew_opts[oi, int(S.OptionCol.REF_CNT)])
+                    if roff >= 0 and rcnt > 0:
+                        for ri in range(roff, min(roff + rcnt, len(rew_refs))):
+                            if int(rew_refs[ri, int(S.RefCol.CATEGORY)]) == ref_cat_rel:
+                                vid = int(rew_refs[ri, int(S.RefCol.VOCAB_ID)])
+                                break
+                if vid > 0:
+                    ppm_rows.append(np.array([
+                        rew_kind_int,
+                        int(S.PubParentMenuItemKind.REWARD_RELIC),
+                        int(S.PubParentMenuVocabCat.RELIC),
+                        vid,
+                        -1,
+                        -1,
+                        fl_pending | fl_enabled,
+                        slot_pos,
+                    ], dtype=np.int32))
+            elif rid_potion >= 0 and rk == rid_potion:
+                vid = 0
+                rt = int(rew_opts[oi, int(S.OptionCol.REF_TABLE)])
+                rr = int(rew_opts[oi, int(S.OptionCol.REF_ROW)])
+                if rt == t_pot and 0 <= rr < len(rew_potions):
+                    vid = int(rew_potions[rr, int(S.PotionCol.POTION_ID)])
+                elif len(rew_refs) > 0:
+                    roff = int(rew_opts[oi, int(S.OptionCol.REF_OFF)])
+                    rcnt = int(rew_opts[oi, int(S.OptionCol.REF_CNT)])
+                    if roff >= 0 and rcnt > 0:
+                        for ri in range(roff, min(roff + rcnt, len(rew_refs))):
+                            if int(rew_refs[ri, int(S.RefCol.CATEGORY)]) == ref_cat_pot:
+                                vid = int(rew_refs[ri, int(S.RefCol.VOCAB_ID)])
+                                break
+                if vid > 0:
+                    is_locked = (int(rew_opts[oi, int(S.OptionCol.FLAGS)]) & locked_flag) != 0
+                    fl = fl_pending | (0 if is_locked else fl_enabled)
+                    ppm_rows.append(np.array([
+                        rew_kind_int,
+                        int(S.PubParentMenuItemKind.REWARD_POTION),
+                        int(S.PubParentMenuVocabCat.POTION),
+                        vid,
+                        -1,
+                        -1,
+                        fl,
+                        slot_pos,
+                    ], dtype=np.int32))
+            elif rid_gold >= 0 and rk == rid_gold:
+                amt = max(0, int(rew_opts[oi, int(S.OptionCol.AMOUNT)]))
+                ppm_rows.append(np.array([
+                    rew_kind_int,
+                    int(S.PubParentMenuItemKind.REWARD_GOLD),
+                    int(S.PubParentMenuVocabCat.NONE),
+                    0,
+                    -1,
+                    amt,
+                    fl_pending | fl_enabled,
+                    slot_pos,
+                ], dtype=np.int32))
+            elif (rid_card >= 0 and rk == rid_card) or (rid_spec >= 0 and rk == rid_spec):
+                ppm_rows.append(np.array([
+                    rew_kind_int,
+                    int(S.PubParentMenuItemKind.REWARD_CARD_PACK),
+                    int(S.PubParentMenuVocabCat.NONE),
+                    0,
+                    -1,
+                    -1,
+                    fl_pending | fl_enabled,
+                    slot_pos,
+                ], dtype=np.int32))
+    elif cr_ppm is not None and len(cr_ppm) > 0:
+        # Fallback without vocab/reward_type_ids: keep only cr_ppm REWARD rows whose SLOT_POS
+        # is still present as an unclaimed REWARD_ITEM on rew_frame, updating POTION ENABLED.
+        live_opt_by_pos: dict[int, int] = {}
+        for oi in range(len(rew_opts)):
+            if (
+                int(rew_opts[oi, int(S.OptionCol.KIND)]) == rew_item_kind
+                and int(rew_opts[oi, int(S.OptionCol.SEAT)]) == acting_seat
+            ):
+                sp = max(0, min(63, int(rew_opts[oi, int(S.OptionCol.POS)])))
+                live_opt_by_pos.setdefault(sp, oi)
+        for i in range(len(cr_ppm)):
+            if int(cr_ppm[i, int(S.PubParentMenuCol.PARENT_KIND)]) != rew_kind_int:
+                continue
+            sp = int(cr_ppm[i, int(S.PubParentMenuCol.SLOT_POS)])
+            oi = live_opt_by_pos.get(sp)
+            if oi is None:
+                continue
+            row = np.asarray(cr_ppm[i], dtype=np.int32).copy()
+            ik = int(row[int(S.PubParentMenuCol.ITEM_KIND)])
+            if ik == int(S.PubParentMenuItemKind.REWARD_POTION):
+                is_locked = (int(rew_opts[oi, int(S.OptionCol.FLAGS)]) & locked_flag) != 0
+                row[int(S.PubParentMenuCol.FLAGS)] = fl_pending | (0 if is_locked else fl_enabled)
+            ppm_rows.append(row)
+
+    if not ppm_rows:
+        return np.zeros((0, nc), dtype="<i4")
+
+    ppm_arr = np.stack(ppm_rows, axis=0).astype("<i4", copy=False)
+    # Strictly ascending by (PARENT_KIND, ITEM_KIND, SLOT_POS, VOCAB_CAT, VOCAB_ID, PRICE, AMOUNT)
+    ppm_order = np.lexsort((
+        ppm_arr[:, int(S.PubParentMenuCol.AMOUNT)],
+        ppm_arr[:, int(S.PubParentMenuCol.PRICE)],
+        ppm_arr[:, int(S.PubParentMenuCol.VOCAB_ID)],
+        ppm_arr[:, int(S.PubParentMenuCol.VOCAB_CAT)],
+        ppm_arr[:, int(S.PubParentMenuCol.SLOT_POS)],
+        ppm_arr[:, int(S.PubParentMenuCol.ITEM_KIND)],
+        ppm_arr[:, int(S.PubParentMenuCol.PARENT_KIND)],
+    ))
+    ppm_arr = ppm_arr[ppm_order]
+    if len(ppm_arr) > 1:
+        key_cols = (
+            int(S.PubParentMenuCol.PARENT_KIND),
+            int(S.PubParentMenuCol.ITEM_KIND),
+            int(S.PubParentMenuCol.SLOT_POS),
+            int(S.PubParentMenuCol.VOCAB_CAT),
+            int(S.PubParentMenuCol.VOCAB_ID),
+            int(S.PubParentMenuCol.PRICE),
+            int(S.PubParentMenuCol.AMOUNT),
+        )
+        keep = [0]
+        for i in range(1, len(ppm_arr)):
+            if any(int(ppm_arr[i, c]) != int(ppm_arr[keep[-1], c]) for c in key_cols):
+                keep.append(i)
+        ppm_arr = ppm_arr[keep]
+    max_rows = int(getattr(S, "PUB_PARENT_MENU_MAX_ROWS", 64))
+    if len(ppm_arr) > max_rows:
+        ppm_arr = ppm_arr[:max_rows]
+    return np.ascontiguousarray(ppm_arr, dtype="<i4")
+
+
+def build_card_reward_preinfer_frame(
+    rew_frame: Any,
+    cr_frame: Any,
+    S: Any,
+    *,
+    vocab: Any = None,
+    reward_type_ids: Mapping[str, int] | None = None,
+) -> Any | None:
     """Synthesize a schema-valid CARD_REWARD Frame combining:
       - Current post-relic player/run state from ``rew_frame`` (SEATS, owned DECK cards,
-        owned RELICS, owned POTIONS, MAP, GLOBAL run stats, and any extension trailers), and
+        owned RELICS, owned POTIONS, MAP, GLOBAL run stats, live PUB_PARENT_MENU, and other
+        extension trailers), and
       - The already-observed CardReward offer from ``cr_frame`` (Zone.OFFER cards,
         OptionKind.CARD_REWARD_ALT options, CARD_REWARD_FLAGS, and CARD_REWARD ACTIONS).
 
@@ -209,6 +516,7 @@ def build_card_reward_preinfer_frame(rew_frame: Any, cr_frame: Any, S: Any) -> A
     ``spire.proto.Frame`` objects (packed and re-parsed via ``parse_frame`` so native C
     tokenizers work seamlessly) and lightweight ``SimpleNamespace`` mock frames in unit tests.
     """
+    eff_reward_type_ids = reward_type_ids if reward_type_ids is not None else _extract_reward_type_ids(vocab)
     has_payload = hasattr(rew_frame, "payload") and hasattr(cr_frame, "payload")
 
     def _tbl(frame: Any, tid: int) -> np.ndarray:
@@ -488,12 +796,21 @@ def build_card_reward_preinfer_frame(rew_frame: Any, cr_frame: Any, S: Any) -> A
     ]
 
     if not has_payload:
+        ppm_ncols = int(getattr(S, "PUB_PARENT_MENU_N_COLS", 8))
+        rebuilt_ppm = None
+        if (
+            getattr(rew_frame, "pub_parent_menu", None) is not None
+            or getattr(cr_frame, "pub_parent_menu", None) is not None
+            or eff_reward_type_ids is not None
+        ):
+            rebuilt_ppm = _rebuild_pub_parent_menu(rew_frame, cr_frame, S, ppm_ncols, eff_reward_type_ids)
         return SimpleNamespace(
             gvals=gvals,
             tables=tables_list,
             episode_id=int(getattr(rew_frame, "episode_id", -1)),
             step_id=int(getattr(rew_frame, "step_id", 0)) + 1,
             n_actions=len(actions),
+            pub_parent_menu=rebuilt_ppm,
         )
 
     # 9. Pack a full schema-valid binary Frame (preserving rew_frame's extension trailers)
@@ -653,11 +970,7 @@ def build_card_reward_preinfer_frame(rew_frame: Any, cr_frame: Any, S: Any) -> A
                 trailer_bytes.extend(struct.pack("<5i", tid, pcre_arr.shape[0], nc, new_off, pcre_h_i32))
                 trailer_bytes.extend(pcre_raw)
             elif tid == ppm_tid and nc == ppm_ncols:
-                cr_ppm = getattr(cr_frame, "pub_parent_menu", None)
-                if cr_ppm is not None and len(cr_ppm) > 0:
-                    ppm_arr = np.ascontiguousarray(cr_ppm, dtype="<i4")
-                else:
-                    ppm_arr = np.zeros((0, nc), dtype="<i4")
+                ppm_arr = _rebuild_pub_parent_menu(rew_frame, cr_frame, S, nc, eff_reward_type_ids)
                 ppm_raw = ppm_arr.tobytes()
                 ppm_h32 = _fnv1a32_bytes(ppm_raw)
                 ppm_h_i32 = ppm_h32 - (1 << 32) if ppm_h32 >= (1 << 31) else ppm_h32
@@ -690,6 +1003,20 @@ def build_card_reward_preinfer_frame(rew_frame: Any, cr_frame: Any, S: Any) -> A
     return parse_frame(bytes(buf), verify_hashes=False)
 
 
+# Fallback Curse card names when Catalog is not passed to UXGuard
+CURSE_CARD_FALLBACK = frozenset({
+    "ASCENDERS_BANE", "BAD_LUCK", "CLUMSY", "CURSE_OF_THE_BELL", "DEBT",
+    "DECAY", "DOUBT", "ENTHUSIASM", "FOOLISH", "GREED", "GUILT", "INJURY",
+    "NECROCURSE", "NORMALITY", "PAIN", "PARASITE", "POOR_SLEEP", "REGRET",
+    "SHAME", "SPORES", "WRITHE",
+})
+
+# Relics/cards that still gain direct benefit from discarding under Fiddle (draw blocked)
+DISCARD_BENEFIT_RELICS = frozenset({"TINGSHA", "TOUGH_BANDAGES"})
+DISCARD_BENEFIT_CARDS = frozenset({"REFLEX", "TACTICIAN"})
+_KW_BIT_SLY = 1 << 5
+
+
 @dataclass
 class UXGuardConfig:
     fix_poison_lethal: bool = True
@@ -698,6 +1025,8 @@ class UXGuardConfig:
     fix_reward_relic_order: bool = True
     fix_pointless_potion_discard: bool = True
     fix_trial_double_down: bool = True
+    fix_dollys_mirror_curse: bool = True
+    fix_fiddle_gambling_chip: bool = True
 
 
 @dataclass
@@ -711,6 +1040,8 @@ class UXGuardStats:
     reward_preinfer_reopens: int = 0
     potion_discards_blocked: int = 0
     trial_double_down_blocked: int = 0
+    dollys_mirror_curse_blocked: int = 0
+    fiddle_gambling_chip_blocked: int = 0
     # Granular breakdown of potion_discards_blocked (sum == potion_discards_blocked)
     potion_reward: int = 0
     potion_map: int = 0
@@ -729,6 +1060,8 @@ class UXGuardStats:
             + self.reward_relic_order_fixes
             + self.potion_discards_blocked
             + self.trial_double_down_blocked
+            + self.dollys_mirror_curse_blocked
+            + self.fiddle_gambling_chip_blocked
         )
 
     def record_relic_order_fix(self, relic_label: str) -> None:
@@ -767,6 +1100,8 @@ class UXGuardStats:
             "reward_preinfer_reopens": self.reward_preinfer_reopens,
             "potion_discards_blocked": self.potion_discards_blocked,
             "trial_double_down_blocked": self.trial_double_down_blocked,
+            "dollys_mirror_curse_blocked": self.dollys_mirror_curse_blocked,
+            "fiddle_gambling_chip_blocked": self.fiddle_gambling_chip_blocked,
             "potion_breakdown": {
                 "reward": self.potion_reward,
                 "map": self.potion_map,
@@ -849,7 +1184,7 @@ class _EpisodeState:
 class UXGuard:
     """Stateful per-env / per-session fair-play inference UX guard."""
 
-    def __init__(self, vocab: Any, schema_mod: Any, cfg: UXGuardConfig | None = None) -> None:
+    def __init__(self, vocab: Any, schema_mod: Any, cfg: UXGuardConfig | None = None, *, catalog: Any = None) -> None:
         self.cfg = cfg or UXGuardConfig()
         self.S = schema_mod
         self.stats = UXGuardStats()
@@ -882,6 +1217,7 @@ class UXGuard:
         self.potion_discard_exempt_non_combat_relics = _ids("relic", POTION_DISCARD_EXEMPT_NON_COMBAT_RELICS)
         self.potion_discard_exempt_non_combat_full_relics = _ids("relic", POTION_DISCARD_EXEMPT_NON_COMBAT_FULL_RELICS)
         self.reward_relic_before_card_relics = _ids("relic", REWARD_RELIC_BEFORE_CARD_RELICS)
+        self.card_reward_mutating_relics = _ids("relic", CARD_REWARD_MUTATING_RELICS)
         self.reward_relic_before_gold_relics = _ids("relic", REWARD_RELIC_BEFORE_GOLD_RELICS)
         self.gold_blocking_relics = _ids("relic", GOLD_BLOCKING_RELICS)
         pot_cat = vocab.categories.get("potion")
@@ -924,6 +1260,13 @@ class UXGuard:
         self.reward_card_like_ids: set[int] = {
             x for x in (self.reward_card_id, self.reward_special_card_id) if x >= 0
         }
+        self._reward_type_ids: dict[str, int] = {
+            "card": self.reward_card_id,
+            "special_card": self.reward_special_card_id,
+            "relic": self.reward_relic_id,
+            "potion": self.reward_potion_id,
+            "gold": self.reward_gold_id,
+        }
 
         # CardRewardAlt SKIP id
         alt_cat = vocab.categories.get("card_reward_alt")
@@ -940,6 +1283,38 @@ class UXGuard:
             for name, idx_val in pt_cat.index.items():
                 if name.lower() == "debuff":
                     self.power_debuff_id = idx_val
+
+        # Dolly's Mirror & Gambling Chip × Fiddle prompt / relic / card IDs
+        pk_cat = vocab.categories.get("prompt_key")
+        self.dollys_mirror_prompt_id = (
+            int(pk_cat.index.get("relics/DOLLYS_MIRROR.selectionScreenPrompt", -1))
+            if pk_cat is not None else -1
+        )
+        self.gambling_chip_prompt_id = (
+            int(pk_cat.index.get("relics/GAMBLING_CHIP.selectionScreenPrompt", -1))
+            if pk_cat is not None else -1
+        )
+        self.fiddle_relic_id = int(rel_cat.index.get("FIDDLE", -1)) if rel_cat is not None else -1
+        self.discard_benefit_relics = _ids("relic", DISCARD_BENEFIT_RELICS)
+        self.discard_benefit_cards = _ids("card", DISCARD_BENEFIT_CARDS)
+        self.curse_card_ids: set[int] = _ids("card", CURSE_CARD_FALLBACK)
+        if catalog is not None:
+            raw_cats = (
+                catalog.raw.get("categories")
+                if isinstance(getattr(catalog, "raw", None), dict)
+                else getattr(catalog, "categories", None)
+            )
+            card_entries = raw_cats.get("card") if isinstance(raw_cats, dict) else None
+            if isinstance(card_entries, dict):
+                for cid_key, lvls in card_entries.items():
+                    if not lvls:
+                        continue
+                    info0 = lvls[0] if isinstance(lvls, list) else lvls
+                    if isinstance(info0, dict) and str(info0.get("type", "")).lower() == "curse":
+                        try:
+                            self.curse_card_ids.add(int(cid_key))
+                        except (TypeError, ValueError):
+                            pass
 
     def reset_env(self, env_id: Any) -> None:
         self._ep.pop(env_id, None)
@@ -991,6 +1366,34 @@ class UXGuard:
                     int(rels[rr, int(S.RelicCol.FLAGS)]),
                 ))
         return tuple(out)
+
+    def _owned_mutating_relic_counts(self, frame: Any) -> dict[int, int]:
+        """Multiset count of acting seat's OWNED relics that can mutate existing CardReward offers."""
+        if not self.card_reward_mutating_relics:
+            return {}
+        S = self.S
+        rels = frame.tables[int(S.Table.RELICS)]
+        if rels is None or len(rels) == 0:
+            return {}
+        seat = self._acting_seat(frame)
+        owned_zone = int(S.ItemZone.OWNED)
+        counts: dict[int, int] = {}
+        for rr in range(len(rels)):
+            if int(rels[rr, int(S.RelicCol.ZONE)]) == owned_zone and int(rels[rr, int(S.RelicCol.SEAT)]) == seat:
+                rid = int(rels[rr, int(S.RelicCol.RELIC_ID)])
+                if rid in self.card_reward_mutating_relics:
+                    counts[rid] = counts.get(rid, 0) + 1
+        return counts
+
+    def _mutating_relic_acquired_since(self, prev_frame: Any, cur_frame: Any) -> bool:
+        """True iff acting seat acquired >= 1 new card-reward-mutating relic since ``prev_frame``."""
+        if not self.card_reward_mutating_relics or prev_frame is None:
+            return False
+        cur_counts = self._owned_mutating_relic_counts(cur_frame)
+        if not cur_counts:
+            return False
+        prev_counts = self._owned_mutating_relic_counts(prev_frame)
+        return any(cnt > prev_counts.get(rid, 0) for rid, cnt in cur_counts.items())
 
     def _owned_deck_signature(self, frame: Any) -> tuple[Any, ...]:
         """Public canonical signature of acting seat's DECK cards + key instance metadata.
@@ -1534,6 +1937,80 @@ class UXGuard:
 
         return {}
 
+    def _dollys_mirror_curse_bans(self, frame: Any, acts: np.ndarray) -> set[int]:
+        """Issue #9: On Dolly's Mirror card duplication prompt, ban duplicating Curse cards when any non-Curse exists."""
+        S = self.S
+        if self.dollys_mirror_prompt_id < 0 or not self.curse_card_ids:
+            return set()
+        if int(frame.gvals[int(S.G.PROMPT_KEY)]) != self.dollys_mirror_prompt_id:
+            return set()
+        cards = frame.tables[int(S.Table.CARDS)]
+        if cards is None or len(cards) == 0:
+            return set()
+        sel_verb = int(S.Verb.SELECT_CARD)
+        curse_acts: set[int] = set()
+        non_curse_found = False
+        for ai in range(len(acts)):
+            if int(acts[ai, int(S.ActionCol.VERB)]) != sel_verb:
+                continue
+            crow = int(acts[ai, int(S.ActionCol.SRC_ROW)])
+            if not (0 <= crow < len(cards)):
+                continue
+            cid = int(cards[crow, int(S.CardCol.CARD_ID)])
+            if cid in self.curse_card_ids:
+                curse_acts.add(ai)
+            else:
+                non_curse_found = True
+        return curse_acts if (curse_acts and non_curse_found) else set()
+
+    def _fiddle_gambling_chip_bans(self, frame: Any, acts: np.ndarray) -> set[int]:
+        """Issue #11: Under Fiddle (cannot draw mid-turn), Gambling Chip discards cards and draws 0.
+        Ban discarding when Confirm(0 cards) is legal and no discard-trigger relic/card (Tingsha/ToughBandages/Sly/Reflex/Tactician) is present."""
+        S = self.S
+        if self.gambling_chip_prompt_id < 0 or self.fiddle_relic_id < 0:
+            return set()
+        if int(frame.gvals[int(S.G.PROMPT_KEY)]) != self.gambling_chip_prompt_id:
+            return set()
+        rels = frame.tables[int(S.Table.RELICS)]
+        if rels is None or len(rels) == 0:
+            return set()
+        act_seat = int(frame.gvals[int(S.G.ACTING_SEAT)])
+        owned_zone = int(S.ItemZone.OWNED)
+        has_fiddle = False
+        for rr in range(len(rels)):
+            if int(rels[rr, int(S.RelicCol.ZONE)]) != owned_zone:
+                continue
+            rseat = int(rels[rr, int(S.RelicCol.SEAT)])
+            if rseat >= 0 and act_seat >= 0 and rseat != act_seat:
+                continue
+            rid = int(rels[rr, int(S.RelicCol.RELIC_ID)])
+            if rid == self.fiddle_relic_id:
+                has_fiddle = True
+            elif rid in self.discard_benefit_relics:
+                return set()
+        if not has_fiddle:
+            return set()
+
+        sel_verb = int(S.Verb.SELECT_CARD)
+        conf_verb = int(S.Verb.CONFIRM_SELECTION)
+        has_confirm = False
+        sel_acts: set[int] = set()
+        cards = frame.tables[int(S.Table.CARDS)]
+        for ai in range(len(acts)):
+            v = int(acts[ai, int(S.ActionCol.VERB)])
+            if v == conf_verb:
+                has_confirm = True
+            elif v == sel_verb:
+                sel_acts.add(ai)
+                if cards is not None:
+                    crow = int(acts[ai, int(S.ActionCol.SRC_ROW)])
+                    if 0 <= crow < len(cards):
+                        cid = int(cards[crow, int(S.CardCol.CARD_ID)])
+                        kw = int(cards[crow, int(S.CardCol.KEYWORD_BITS)])
+                        if cid in self.discard_benefit_cards or (kw & _KW_BIT_SLY) != 0:
+                            return set()
+        return sel_acts if (has_confirm and sel_acts) else set()
+
     def _is_safe_poison_lethal(self, frame: Any) -> int | None:
         """Return Verb.END_TURN action index if safe guaranteed poison lethal, else None."""
         S = self.S
@@ -1707,12 +2184,27 @@ class UXGuard:
 
                     if state_changed and ai not in relic_order_ban:
                         cached_cr = rset.skipped_cr_frames.get(pos)
+                        if cached_cr is not None and self._mutating_relic_acquired_since(cached_cr, frame):
+                            # A newly acquired relic (e.g. Egg / FresnelLens / Glitter / PaelsWing)
+                            # mutates existing CardReward cards or alternatives in-place on the same
+                            # Rewards screen. Invalidate the stale cached frame and unblock re-opening
+                            # so the real updated offer is observed instead of replaying stale cards.
+                            rset.skipped_cr_pos.discard(pos)
+                            rset.skipped_cr_preinfer_allow.discard(pos)
+                            rset.skipped_cr_frames.pop(pos, None)
+                            rset.skipped_cr_checked_token.pop(pos, None)
+                            continue
                         if (
                             self.cfg.fix_reward_reopen_preinfer
                             and preinfer_fn is not None
                             and cached_cr is not None
                         ):
-                            pre_frame = build_card_reward_preinfer_frame(frame, cached_cr, S)
+                            pre_frame = build_card_reward_preinfer_frame(
+                                frame,
+                                cached_cr,
+                                S,
+                                reward_type_ids=self._reward_type_ids,
+                            )
                             pre_logits = preinfer_fn(pre_frame, ai) if pre_frame is not None else None
                             if pre_frame is not None and pre_logits is not None and len(pre_logits) > 0:
                                 if not peek:
@@ -1746,10 +2238,20 @@ class UXGuard:
             potion_ban_reasons = self._potion_discard_bans(st, kind, frame, acts, owned_by_slot, slots)
         potion_ban = set(potion_ban_reasons.keys())
 
+        # --- Rule 4: Block duplicating Curse cards on Dolly's Mirror (Issue #9) ---
+        mirror_curse_ban: set[int] = set()
+        if self.cfg.fix_dollys_mirror_curse and kind == int(S.Kind.CARD_SELECT):
+            mirror_curse_ban = self._dollys_mirror_curse_bans(frame, acts)
+
+        # --- Rule 5: Block 0-draw Gambling Chip discards under Fiddle (Issue #11) ---
+        fiddle_chip_ban: set[int] = set()
+        if self.cfg.fix_fiddle_gambling_chip and kind == int(S.Kind.CARD_SELECT):
+            fiddle_chip_ban = self._fiddle_gambling_chip_bans(frame, acts)
+
         # Combine ban groups safely: never mask all legal actions (always keep >= 1 legal option).
         already_illegal = {ai for ai in range(n_act) if not np.isfinite(scores[ai])}
         effective_ban: set[int] = set()
-        for group in (unsafe_event_ban, relic_order_ban, reopen_ban, potion_ban):
+        for group in (unsafe_event_ban, relic_order_ban, reopen_ban, potion_ban, mirror_curse_ban, fiddle_chip_ban):
             if not group:
                 continue
             cand = effective_ban | group
@@ -1769,6 +2271,12 @@ class UXGuard:
             elif chosen in potion_ban:
                 event = "pointless_potion_discard"
                 reason = potion_ban_reasons[chosen]
+            elif chosen in mirror_curse_ban:
+                event = "dollys_mirror_curse"
+                reason = "curse_copy"
+            elif chosen in fiddle_chip_ban:
+                event = "fiddle_gambling_chip"
+                reason = "fiddle_no_draw"
             applied_ban = set(effective_ban)
             for ai in effective_ban:
                 scores[ai] = -np.inf
@@ -1800,6 +2308,10 @@ class UXGuard:
                 self.stats.reward_reopens_blocked += 1
             elif event == "pointless_potion_discard":
                 self.stats.record_potion_block(reason or "combat")
+            elif event == "dollys_mirror_curse":
+                self.stats.dollys_mirror_curse_blocked += 1
+            elif event == "fiddle_gambling_chip":
+                self.stats.fiddle_gambling_chip_blocked += 1
             elif event == "poison_lethal":
                 self.stats.poison_shortcuts += 1
 

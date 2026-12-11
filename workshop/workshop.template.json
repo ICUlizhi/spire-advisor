@@ -8,5 +8,5 @@
   ],
   "dependencies": [],
   "contentDescriptors": [],
-  "changeNote": "v1.7.3: Fix Pandora's Box RNG double-evaluation bug in DrawKnowledgeTracker (skip out-of-combat transforms/upgrades + Harmony ref single-materialization); includes all v1.7.0–v1.7.2 updates (full 6-role 1207 control modules: fool_control_v1 / defect_detail_v1 / ironclad,silent,regent,necro_control_v1+v2, Wave3Ult Calc6r4 & Dread orb_control_v1, Apple M1 MPS zero-int64-atomic fix, FoulPotion shop fix, Pandora's Box auto-confirm)."
+  "changeNote": "v1.9.0: Adapt to Slay the Spire 2 v0.115.0; fix Windows save-file handle lock, shop DoRelicFlash NRE crash, port-47800 collision fallback, installer torch DLL retry loop & Store Python discovery, TheGambitPower lethal cliff, UXGuard edge cases, and Apple MPS scatter_reduce; add F11 Custom Speed Presets, single-language UI selector, live HUD Scale/Top-N/Top-P, handheld clickable Details/Fold mini-pill, and full Mod & model step version display."
 }

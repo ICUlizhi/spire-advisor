@@ -1,21 +1,20 @@
-[h1]SpireAdvisor v1.7.3 — 《杀戮尖塔2》全 6 角色实时 AI 决策顾问 & 可观赏自动爬塔 Mod[/h1]
+[h1]SpireAdvisor v1.9.0 — 《杀戮尖塔2》全 6 角色实时 AI 决策顾问 & 可观赏自动爬塔 Mod[/h1]
 
-[b]SpireAdvisor[/b] 是一款面向《杀戮尖塔2》（Slay the Spire 2，v0.114.0）的实时 AI 决策顾问与自动爬塔 Mod。接入开源 [url=https://github.com/YuuLuo/spirenet]SpireNet[/url] 强化学习模型，完整支持全 6 个角色（铁甲战士 / 静默猎手 / 故障机器人 / 储君 / 亡灵契约师 / 愚者）标准模式与恐惧模式（Dread）最新权重，在每个决策点实时展示出牌/选牌/路线/商店胜率推荐，并支持一键可观赏自动爬塔。
+[b]SpireAdvisor[/b] 是一款面向《杀戮尖塔2》（Slay the Spire 2，v0.115.0）的实时 AI 决策顾问与自动爬塔 Mod。接入开源 [url=https://github.com/YuuLuo/spirenet]SpireNet[/url] 强化学习模型，完整支持最新 [code]Calc6r6[/code] 与全 6 个角色（铁甲战士 / 静默猎手 / 故障机器人 / 储君 / 亡灵契约师 / 愚者）标准模式与恐惧模式（Dread）最新权重，在每个决策点实时展示出牌/选牌/路线/商店胜率推荐，并支持一键可观赏自动爬塔。
 
 [b]内置本地推理服务，零 Python 开箱即用：开游戏自动启动，关游戏自动退出零残留！[/b]
 
-[h2]🆕 v1.7.3 主要更新与修复（含 v1.7.0–v1.7.2）[/h2]
+[h2]🆕 v1.9.0 主要更新与修复[/h2]
 [list]
-[*][b]修复潘多拉魔盒 RNG 二次消耗 Bug（v1.7.3）[/b]：修复 [code]DrawKnowledgeTracker.TransformPrefix[/code]（及 [code]UpgradePrefix / CmdAddPrefix[/code]）提前遍历原版延迟 LINQ 迭代器导致潘多拉魔盒转牌 RNG 多抽一轮的问题；改为战斗外直接跳过 + Harmony [code]ref[/code] 单次物化，100% 保证与原版种子和随机序列一致。
-[*][b]全 6 角色 1207 专精控制模块完整支持（v1.7.2）[/b]：内置纯 Python 跨平台实现 [code]fool_control_v1[/code]（84% 胜率愚者）、[code]defect_detail_v1[/code]（12 层机器人）及铁甲/静默/储君/亡灵 [code]control_v1/v2[/code]，与训练侧 0 误差 bit-exact 对齐，支持 6 角色最新 1207 权重与恐惧模式 [code]orb_control_v1[/code]，同时 100% 向下兼容 [code]w3ult / 1130all / v2.1 / v2.0[/code]。
-[*][b]Apple M1 / macOS MPS 兼容修复（v1.7.1）[/b]：清除推理路径中全部 [code]int64[/code] 原子操作，[code]--device auto[/code] 支持重载/推理异常自动回退 CPU。
-[*][b]Wave3Ult（Calc5 / Calc6 / Calc6r4）与交互修复（v1.7.0）[/b]：同步 35 个 Calc6r4 公平观测编码文件；修复潘多拉魔盒只读展示界面自动确认卡住、以及污浊药水商店与大地图可用性判定。
+[*][b]全面适配《杀戮尖塔2》v0.115.0[/b]：同步更新编码器与英文词表基线，现有全部 SpireNet 权重 100% 兼容，无需重下权重。
+[*][b]核心稳定性与 Bug 修复[/b]：彻底修复 Windows 子进程继承游戏句柄引发的存档锁、商店 0.4 秒遗物闪烁空指针崩溃、47800 端口被占时的误连假死（自动协议探测与空闲端口回退）、首次装依赖自检吞错死循环（识别商店版 Python / VC++ DLL 缺失立即熔断提示），补齐孤注一掷防斩杀、多莉之镜禁复制诅咒、提琴×赌博筹码防空弃、熔岩灯/飞翼吊坠遗物顺序及 Apple M1 MPS 兼容修复。
+[*][b]界面、语言与模板全面升级[/b]：HUD 与 F11 完整展示 Mod 版本号与完整模型文件名/训练步数（不再截断尾部）；F11 新增「自定义速度模板」保存/切换/删除、「界面语言」单语言切换（跟随游戏 / 简体中文 / English）、实时缩放滑块（65%–180%）与 Top-N / Top-P 概率截断；HUD 顶部新增可点击「详情」「收起（迷你条）」按钮，完美适配掌机与高缩放屏幕。
 [/list]
 
 [h2]🚀 只需 2 步即可上手（无需手动折腾 server）[/h2]
 [olist]
 [*]在创意工坊点击 [b]订阅[/b]，并在游戏「设置 → Mods」中启用 SpireAdvisor（首次启用按游戏提示重启一次）。
-[*]下载配套模型权重（[b].pt[/b] 文件，适配游戏 v0.114.0）：
+[*]下载配套模型权重（[b].pt[/b] 文件，兼容游戏 v0.115.0 / v0.114.0）：
 [url=https://github.com/YuuLuo/spirenet/releases]https://github.com/YuuLuo/spirenet/releases[/url]
 （完整支持全 6 角色最新 19M EMA 权重与 SpireNet v2.0 权重：铁甲战士 / 静默猎手 / 故障机器人 / 储君 / 亡灵契约师 / 愚者，同一角色放 1 个文件即可，支持多角色热添加与自动热切换）。
 [*]打开游戏后，点击右上角 HUD 面板里的 [b]「📂 打开模型目录」[/b] 按钮（目录位于 [code]%LOCALAPPDATA%\SpireAdvisor\models\[/code]），把下载好的 [code].pt[/code] 文件拖进去——[b]无需重启游戏[/b]，Mod 会在几秒内自动检测到模型并后台拉起本地推理服务！

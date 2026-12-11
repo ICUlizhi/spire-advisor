@@ -1,21 +1,20 @@
-[h1]SpireAdvisor v1.7.3 — Real-Time 6-Role AI Advisor & Watchable Auto-Play for Slay the Spire 2[/h1]
+[h1]SpireAdvisor v1.9.0 — Real-Time 6-Role AI Advisor & Watchable Auto-Play for Slay the Spire 2[/h1]
 
-[b]SpireAdvisor[/b] brings trained [url=https://github.com/YuuLuo/spirenet]SpireNet[/url] reinforcement-learning agents for all 6 characters (Standard & Dread modes) directly into [b]Slay the Spire 2 (v0.114.0)[/b]. At every decision point, see ranked action probabilities, win chance [b]P(Win)[/b], state value [b]V[/b], and on-screen Top-K highlights — or toggle watchable auto-play at any time.
+[b]SpireAdvisor[/b] brings trained [url=https://github.com/YuuLuo/spirenet]SpireNet[/url] reinforcement-learning agents for all 6 characters (Standard & Dread modes, up to [code]Calc6r6[/code]) directly into [b]Slay the Spire 2 (v0.115.0)[/b]. At every decision point, see ranked action probabilities, win chance [b]P(Win)[/b], native top-bar live win rate, state value [b]V[/b], and on-screen Top-K highlights — or toggle watchable auto-play at any time.
 
 [b]Zero-Hassle Bundled Server:[/b] The pure-Python local inference server is bundled right inside the Workshop mod — it [b]starts automatically when you launch the game[/b] and [b]exits cleanly when you close the game[/b].
 
-[h2]🆕 What's New in v1.7.3 (including v1.7.0–v1.7.2)[/h2]
+[h2]🆕 What's New in v1.9.0[/h2]
 [list]
-[*][b]Fix Pandora's Box RNG Double-Evaluation (v1.7.3)[/b]: Skips out-of-combat deck transforms/upgrades in [code]DrawKnowledgeTracker[/code] and materializes deferred LINQ [code]IEnumerable<T>[/code] arguments once via Harmony [code]ref[/code] parameters in [code]TransformPrefix[/code], [code]UpgradePrefix[/code], and [code]CmdAddPrefix[/code], guaranteeing 100% vanilla seed & RNG parity.
-[*][b]Full 6-Role 1207 Specialist Control Modules (v1.7.2)[/b]: Pure-Python bit-exact implementations of [code]fool_control_v1[/code] (84% A10 Fool), [code]defect_detail_v1[/code] (12L Defect), and [code]ironclad/silent/regent/necro_control_v1+v2[/code], plus Dread-mode [code]orb_control_v1[/code] and full backward compatibility ([code]w3ult / 1130all / v2.1 / v2.0[/code]).
-[*][b]Apple M1 / macOS MPS Compatibility (v1.7.1)[/b]: Eliminated all [code]int64[/code] scatter/index_add atomics on MPS and added [code]--device auto[/code] CPU fallback on reload/infer errors.
-[*][b]Wave3Ult (Calc5 / Calc6 / Calc6r4) & Interaction Fixes (v1.7.0)[/b]: Synced all 35 Calc6r4 observation encoder files; fixed Pandora's Box [code]NSimpleCardsViewScreen[/code] auto-confirm stall and [code]FoulPotion[/code] shop/map usability.
+[*][b]Slay the Spire 2 v0.115.0 Adaptation[/b]: Updated observation encoder hooks and English localization baseline for [code]v0.115.0[/code] with 100% compatibility for all existing SpireNet weights.
+[*][b]Critical Stability & Gameplay Fixes[/b]: Fixed Windows save-file handle inheritance lock (Win32 handle allowlist), shop 0.4s [code]DoRelicFlash[/code] NRE crash, port-47800 foreign-service collision (hello probe + auto free-port fallback), installer [code]import torch[/code] DLL retry loop & Store Python discovery, [code]TheGambitPower[/code] lethal cliff, UXGuard safeguards (Dolly's Mirror Curse ban, Fiddle + Gambling Chip, Lava Lamp / Wing Charm, Ectoplasm, v0.114/v0.115 counter relics), and Apple Silicon MPS [code]int32[/code] scatter_reduce compatibility.
+[*][b]UI, Language & Handheld Upgrades[/b]: Full Mod version and untruncated model filename + training step display; F11 Custom Speed Presets (save/load/delete all 12 timers), single-language UI selector (Follow Game / Chinese / English), live HUD Scale (65%–180%) & Top-N / Top-P filtering, plus clickable HUD Details & Fold-to-mini-pill buttons for handheld/touch play.
 [/list]
 
 [h2]🚀 2-Step Setup (No Manual Server Scripts Needed)[/h2]
 [olist]
 [*][b]Subscribe[/b] on Steam Workshop and enable SpireAdvisor in [b]Settings → Mods[/b] (restart once on first-time mod approval).
-[*]Download one or more [code].pt[/code] model checkpoints for game v0.114.0 from GitHub Releases:
+[*]Download one or more [code].pt[/code] model checkpoints (compatible with v0.115.0 / v0.114.0) from GitHub Releases:
 [url=https://github.com/YuuLuo/spirenet/releases]https://github.com/YuuLuo/spirenet/releases[/url]
 (supports all 6 characters — Ironclad, Silent, Defect, Regent, Necrobinder, Fool — including the new 6-role 19M EMA weights and legacy v2.0 weights; one file per character; multiple characters hot-switch automatically).
 [*]Launch the game and click [b]"📂 Open Models Folder"[/b] on the HUD panel (stored safely in [code]%LOCALAPPDATA%\SpireAdvisor\models\[/code] so Workshop updates never wipe your weights). Drop the [code].pt[/code] file(s) in — [b]no game restart needed[/b], SpireAdvisor detects them within seconds and boots the local server automatically!
