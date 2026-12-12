@@ -96,6 +96,8 @@ public sealed class Config
     [JsonPropertyName("autoplay_enabled")] public bool AutoplayEnabled { get; set; } = false;
     [JsonPropertyName("autoplay_auto_restart")] public bool AutoplayAutoRestart { get; set; } = false;
     [JsonPropertyName("autoplay_game_mode")] public string AutoplayGameMode { get; set; } = "AUTO";
+    [JsonPropertyName("autoplay_mp_sparring")] public bool AutoplayMpSparring { get; set; } = false;
+    [JsonPropertyName("autoplay_mp_host")] public bool AutoplayMpHost { get; set; } = false;
     [JsonPropertyName("autoplay_character")] public string AutoplayCharacter { get; set; } = "AUTO";
     [JsonPropertyName("autoplay_ascension")] public int AutoplayAscension { get; set; } = -1;
     [JsonPropertyName("autoplay_delay_combat_card_ms")] public int AutoplayDelayCombatCardMs { get; set; } = 650;
@@ -304,6 +306,8 @@ public sealed class Config
         KimiThinkingMode = d.KimiThinkingMode;
         AutoplayAutoRestart = d.AutoplayAutoRestart;
         AutoplayGameMode = d.AutoplayGameMode;
+        AutoplayMpSparring = d.AutoplayMpSparring;
+        AutoplayMpHost = d.AutoplayMpHost;
         AutoplayCharacter = d.AutoplayCharacter;
         AutoplayAscension = d.AutoplayAscension;
         BackgroundKeepAlive = d.BackgroundKeepAlive;

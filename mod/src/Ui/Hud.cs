@@ -67,9 +67,15 @@ public sealed class Hud : IDisposable
     private readonly Label _model;
     private readonly Button _detailBtn;
     private readonly Button _collapseBtn;
+    private readonly Button _sparringBtn;
     private readonly Button _settingsBtn;
     private readonly StyleBoxFlat _headerBtnNormal;
     private readonly StyleBoxFlat _headerBtnActive;
+    private readonly StyleBoxFlat _sparringOffNormal;
+    private readonly StyleBoxFlat _sparringOffHover;
+    private readonly StyleBoxFlat _sparringOnNormal;
+    private readonly StyleBoxFlat _sparringOnHover;
+    private bool _sparringActive;
     private readonly Label _win;
     private readonly Label _value;
     private readonly Label _hp;
@@ -116,6 +122,9 @@ public sealed class Hud : IDisposable
 
     /// <summary>Called when the user collapses or expands the HUD mini-pill.</summary>
     public Action<bool>? CollapsedChanged;
+
+    /// <summary>Called when the user clicks the HUD header's built-in Sparring Mode toggle button.</summary>
+    public Action? ToggleSparring;
 
     private sealed class RowNodes
     {
@@ -198,6 +207,12 @@ public sealed class Hud : IDisposable
         };
         _collapseBtn = MakeHeaderButton(head, "");
         _collapseBtn.Pressed += () => SetCollapsed(true, notify: true);
+        _sparringOffNormal = MakeHeaderBtnBox(new Color(Gold, 0.10f), new Color(Gold, 0.50f));
+        _sparringOffHover = MakeHeaderBtnBox(new Color(Gold, 0.24f), new Color(Gold, 0.90f));
+        _sparringOnNormal = MakeHeaderBtnBox(new Color(Good, 0.22f), new Color(Good, 0.88f));
+        _sparringOnHover = MakeHeaderBtnBox(new Color(Good, 0.34f), Good);
+        _sparringBtn = MakeHeaderButton(head, "🤖");
+        _sparringBtn.Pressed += () => ToggleSparring?.Invoke();
         _settingsBtn = MakeHeaderButton(head, "⚙");
         _settingsBtn.Pressed += () => OpenSettings?.Invoke();
 
@@ -374,6 +389,7 @@ public sealed class Hud : IDisposable
         _miniSettingsBtn.TooltipText = _settingsBtn.TooltipText;
         UpdateDetailButtonVisual();
         UpdateMiniWinLabel();
+        SetSparringState(_sparringActive);
         ResetSize();
     }
 
@@ -382,6 +398,25 @@ public sealed class Hud : IDisposable
         _detailBtn.AddThemeStyleboxOverride("normal", Detailed ? _headerBtnActive : _headerBtnNormal);
         _detailBtn.AddThemeColorOverride("font_color", Detailed ? Cream : ThemeAccent);
     }
+
+    public void SetSparringState(bool active)
+    {
+        _sparringActive = active;
+        bool zh = SpireAdvisor.Decisions.Labels.Chinese;
+        _sparringBtn.Text = active
+            ? (zh ? "🤖 陪练●开" : "🤖 Bot●ON")
+            : (zh ? "🤖 陪练" : "🤖 Bot");
+        _sparringBtn.TooltipText = zh
+            ? "一键开启/关闭联机自动陪练：收到 Steam 邀请立即加入，跟随房主选角(滞后一格)，自动准备并托管打完"
+            : "Toggle MP Auto-Sparring Bot: auto-accept Steam invites, follow host character (lag-by-1), auto-ready & play";
+        _sparringBtn.AddThemeColorOverride("font_color", active ? Good : Gold);
+        _sparringBtn.AddThemeColorOverride("font_hover_color", active ? Good : Cream);
+        _sparringBtn.AddThemeStyleboxOverride("normal", active ? _sparringOnNormal : _sparringOffNormal);
+        _sparringBtn.AddThemeStyleboxOverride("hover", active ? _sparringOnHover : _sparringOffHover);
+        _sparringBtn.AddThemeStyleboxOverride("pressed", active ? _sparringOnHover : _sparringOffHover);
+    }
+
+    private StyleBoxFlat MakeHeaderBtnBox(Color bg, Color border) => MakeBtnBox(bg, border);
 
     private StyleBoxFlat MakeBtnBox(Color bg, Color border)
     {

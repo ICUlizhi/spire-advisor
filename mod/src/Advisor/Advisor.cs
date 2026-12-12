@@ -288,6 +288,8 @@ public sealed class AdvisorLoop : IDisposable
             _cfg.HudCollapsed = collapsed;
             try { _cfg.Save(_configPath); } catch { }
         };
+        _hud.ToggleSparring = ToggleHudSparringHeader;
+        _hud.SetSparringState(_autoPlay.Enabled && (_autoPlay.MpSparring || _autoPlay.MpHost));
         _hud.Moved = p =>
         {
             _cfg.HudX = p.X;
@@ -359,6 +361,7 @@ public sealed class AdvisorLoop : IDisposable
 
     public void Dispose()
     {
+        try { _autoPlay.Dispose(); } catch { }
         try { _kimiCts?.Cancel(); _kimiCts?.Dispose(); } catch { }
         try { _settings.Dispose(); } catch { }
         try { _hud.Dispose(); } catch { }
@@ -1182,9 +1185,20 @@ public sealed class AdvisorLoop : IDisposable
             else
             {
                 UpdateHeaderModel();
-                string readyText = Labels.Chinese ? "本地 AI 已就绪 · 等待对局开始" : "AI server ready · waiting for a run";
-                _hud.SetStatus(!string.IsNullOrEmpty(_autoPlayWarning) ? _autoPlayWarning : readyText);
-                _hud.SetQuickActions(null);
+                string readyText = !_autoPlay.Enabled && _autoPlay.MpHost
+                    ? (Labels.Chinese
+                        ? $"本地 AI 已就绪 · 联机建房模式已开（按 {_cfg.AutoplayKey} 或点下方按钮启动）"
+                        : $"AI ready · MP Auto-Host armed (press {_cfg.AutoplayKey} or click below)")
+                    : !_autoPlay.Enabled && _autoPlay.MpSparring
+                        ? (Labels.Chinese
+                            ? $"本地 AI 已就绪 · 陪练接邀请已开（按 {_cfg.AutoplayKey} 或点「🤖 陪练」启动）"
+                            : $"AI ready · MP Sparring armed (press {_cfg.AutoplayKey} or click Bot)")
+                        : (Labels.Chinese ? "本地 AI 已就绪 · 等待对局开始" : "AI server ready · waiting for a run");
+                string statusText = !string.IsNullOrEmpty(_autoPlayWarning)
+                    ? _autoPlayWarning
+                    : (!string.IsNullOrEmpty(_autoPlay.LobbyStatusText) ? _autoPlay.LobbyStatusText : readyText);
+                _hud.SetStatus(statusText);
+                SyncNoRunQuickActions();
             }
             _hud.SetContext("");
             _hud.ClearRows();
@@ -1199,7 +1213,12 @@ public sealed class AdvisorLoop : IDisposable
             AskDecision = null;
             _marks.Clear();
             _lastMarked = -1;
-            ConnectionStatus(Labels.Chinese ? "等待中 · " + BusyText(r.Note) : "waiting · " + r.Note);
+            string busyMsg = Labels.Chinese ? "等待中 · " + BusyText(r.Note) : "waiting · " + r.Note;
+            if (!string.IsNullOrEmpty(_autoPlay.RunStatusText))
+            {
+                busyMsg += " | " + _autoPlay.RunStatusText;
+            }
+            ConnectionStatus(busyMsg);
             UpdateMismatchWarning();
             return;
         }
@@ -1677,11 +1696,122 @@ public sealed class AdvisorLoop : IDisposable
         RenderLearning();
     }
 
+    private void ToggleHudSparringHeader()
+    {
+        if (_autoPlay.Enabled && (_autoPlay.MpSparring || _autoPlay.MpHost))
+        {
+            _autoPlay.Enabled = false;
+            _autoPlay.ResetPending();
+            _autoPlayWarning = "";
+            _autoPlayMismatchPaused = false;
+            Log.Info("hud header -> MP Bot OFF");
+            RefreshBackgroundGuard();
+            _settings.RefreshFromConfig();
+            UpdateHeaderModel();
+            UpdateMismatchWarning();
+            SyncNoRunQuickActions();
+            _nextScan = 0;
+            return;
+        }
+        ToggleMpSparringQuick();
+    }
+
+    private void ToggleMpSparringQuick()
+    {
+        bool start = !(_autoPlay.Enabled && _autoPlay.MpSparring && !_autoPlay.MpHost);
+        if (start)
+        {
+            _cfg.AutoplayMpSparring = true;
+            _cfg.AutoplayMpHost = false;
+            _cfg.Save(_configPath);
+            _autoPlay.ApplyConfig(_cfg);
+            _autoPlay.Enabled = true;
+            _autoPlay.ResetPending();
+            _autoPlayWarning = "";
+            _autoPlayMismatchPaused = IsSevereCharacterMismatch();
+            Log.Info("hud quick-action -> MP Sparring (Auto-Invite + Host-Follow) ON");
+        }
+        else
+        {
+            _autoPlay.Enabled = false;
+            _autoPlay.ResetPending();
+            _autoPlayWarning = "";
+            _autoPlayMismatchPaused = false;
+            Log.Info("hud quick-action -> MP Sparring Bot OFF");
+        }
+        RefreshBackgroundGuard();
+        _settings.RefreshFromConfig();
+        UpdateHeaderModel();
+        UpdateMismatchWarning();
+        SyncNoRunQuickActions();
+        _nextScan = 0;
+    }
+
+    private void ToggleMpHostBotQuick()
+    {
+        bool start = !(_autoPlay.Enabled && _autoPlay.MpHost);
+        if (start)
+        {
+            _cfg.AutoplayMpHost = true;
+            _cfg.AutoplayMpSparring = true;
+            _cfg.Save(_configPath);
+            _autoPlay.ApplyConfig(_cfg);
+            _autoPlay.Enabled = true;
+            _autoPlay.ResetPending();
+            _autoPlayWarning = "";
+            _autoPlayMismatchPaused = IsSevereCharacterMismatch();
+            Log.Info("hud quick-action -> MP Auto-Host Bot ON");
+        }
+        else
+        {
+            _autoPlay.Enabled = false;
+            _autoPlay.ResetPending();
+            _autoPlayWarning = "";
+            _autoPlayMismatchPaused = false;
+            Log.Info("hud quick-action -> MP Auto-Host Bot OFF");
+        }
+        RefreshBackgroundGuard();
+        _settings.RefreshFromConfig();
+        UpdateHeaderModel();
+        UpdateMismatchWarning();
+        SyncNoRunQuickActions();
+        _nextScan = 0;
+    }
+
+    private void SyncNoRunQuickActions()
+    {
+        if (_shownState != ScanState.NoRun || !_client.Connected)
+        {
+            return;
+        }
+        bool zh = Labels.Chinese;
+        bool sparringOn = _autoPlay.Enabled && _autoPlay.MpSparring && !_autoPlay.MpHost;
+        bool hostOn = _autoPlay.Enabled && _autoPlay.MpHost;
+        string sparringLabel = sparringOn
+            ? (zh ? "⏹ 关闭陪练(接邀请)" : "⏹ Stop Sparring")
+            : (zh ? "🤖 陪练模式(接邀请)" : "🤖 Sparring (Auto-Invite)");
+        string hostLabel = hostOn
+            ? (zh ? "⏹ 停止自动建房" : "⏹ Stop Auto-Host")
+            : (zh ? "🏠 自动建房(24h)" : "🏠 Auto-Host (24/7)");
+        _hud.SetQuickActions(new (string, Action)[]
+        {
+            (sparringLabel, ToggleMpSparringQuick),
+            (hostLabel, ToggleMpHostBotQuick),
+        });
+    }
+
     private void ConnectionStatus(string? busy)
     {
         if (_client.Connected)
         {
-            _hud.SetQuickActions(null);
+            if (_shownState == ScanState.NoRun)
+            {
+                SyncNoRunQuickActions();
+            }
+            else
+            {
+                _hud.SetQuickActions(null);
+            }
             string? status = busy;
             if (string.IsNullOrEmpty(status))
             {
@@ -1691,6 +1821,8 @@ public sealed class AdvisorLoop : IDisposable
                     : waitingInfer ? (Labels.Chinese ? "⏳ 正在推理 / 切换模型…" : "⏳ Thinking / switching model…")
                     : _autoPlayMismatchPaused ? (Labels.Chinese ? "⏸ 自动爬塔已暂停：角色与模型不匹配（切换匹配模型后自动恢复）" : "⏸ Auto-Play paused: character/model mismatch (resumes once matched)")
                     : !string.IsNullOrEmpty(_autoPlayWarning) ? _autoPlayWarning
+                    : !string.IsNullOrEmpty(_autoPlay.RunStatusText) ? _autoPlay.RunStatusText
+                    : !string.IsNullOrEmpty(_autoPlay.LobbyStatusText) ? _autoPlay.LobbyStatusText
                     : null;
             }
             _hud.SetStatus(status);
@@ -1826,11 +1958,16 @@ public sealed class AdvisorLoop : IDisposable
         string modePrefix = string.Equals(_liveSelectionMode, "manual", StringComparison.OrdinalIgnoreCase)
             ? (Labels.Chinese ? "[手动] " : "[Pin] ")
             : "";
+        _hud.SetSparringState(_autoPlay.Enabled && (_autoPlay.MpSparring || _autoPlay.MpHost));
         string autoBadge = !_autoPlay.Enabled
             ? ""
             : _autoPlayMismatchPaused
                 ? (Labels.Chinese ? " · 自动暂停(不匹配)" : " · AUTO PAUSED")
-                : (Labels.Chinese ? " · 自动运行" : " · AUTO");
+                : _autoPlay.MpHost
+                    ? (Labels.Chinese ? " · 联机建房托管" : " · MP HOST BOT")
+                    : _autoPlay.MpSparring
+                        ? (Labels.Chinese ? " · 联机陪练(接邀请)" : " · MP SPARRING")
+                        : (Labels.Chinese ? " · 自动运行" : " · AUTO");
         string proto = _client.Connected ? CurrentProtocolTag() : "";
         string portNote = _server != null && _cfg.AutoManageServer && _server.EffectivePort != _cfg.ServerPort
             ? $" · :{_server.EffectivePort}"
@@ -1845,7 +1982,11 @@ public sealed class AdvisorLoop : IDisposable
         {
             string txt = _autoPlayMismatchPaused
                 ? (Labels.Chinese ? "自动暂停(不匹配)" : "AUTO PAUSED")
-                : (Labels.Chinese ? "自动运行" : "AUTO");
+                : _autoPlay.MpHost
+                    ? (Labels.Chinese ? "联机建房托管" : "MP HOST BOT")
+                    : _autoPlay.MpSparring
+                        ? (Labels.Chinese ? "联机陪练(接邀请)" : "MP SPARRING")
+                        : (Labels.Chinese ? "自动运行" : "AUTO");
             _hud.SetModel(txt + portNote, txt + portNote);
         }
         else
