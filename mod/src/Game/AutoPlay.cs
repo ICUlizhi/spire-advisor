@@ -1782,7 +1782,7 @@ public sealed class AutoPlay : IDisposable
             return;
         }
         NButton? embark = screen._embarkButton ?? screen.GetNodeOrNull<NButton>("ConfirmButton");
-        if (IsButtonClickable(embark))
+        if (IsButtonClickable(embark) && (!isHost || count >= 2))
         {
             Log.Info($"autoplay(mp): marking Ready in multiplayer lobby (host={isHost}, players={count}/{maxPlayers}, asc=A{lobby.Ascension})");
             embark!.ForceClick();
