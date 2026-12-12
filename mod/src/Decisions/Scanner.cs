@@ -5,6 +5,7 @@ using Godot;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Models;
@@ -235,7 +236,10 @@ public sealed class Scanner
             r.Note = "room change";
             return r;
         }
-        if (isMp && rm.ActChangeSynchronizer?.IsWaitingForOtherPlayers() == true)
+        // ActChangeSynchronizer.IsWaitingForOtherPlayers() only checks whether any OTHER seat is not ready yet
+        // (without checking the local seat), so it returns true throughout an entire multiplayer run!
+        // Check _readyPlayers[mySeat] directly: only wait after the LOCAL player has already pressed Boss Proceed.
+        if (isMp && rm.ActChangeSynchronizer?._readyPlayers is { } actReady && mySeat < actReady.Count && actReady[mySeat])
         {
             r.Note = "waiting next act";
             return r;
@@ -394,10 +398,18 @@ public sealed class Scanner
                 return false;
             }
             r.MapPeek = top is NRewardsScreen mapRw && !rm.RewardsSetSynchronizer.IsRewardsSetCompleted(mapRw._rewardsSet);
-            if (isMp && rm.MapSelectionSynchronizer != null)
+            if (isMp && rm.MapSelectionSynchronizer is { } mapSync)
             {
-                MapVote? myVote = rm.MapSelectionSynchronizer.GetVote(me);
-                if (myVote.HasValue && myVote.Value.mapGenerationCount == rm.MapSelectionSynchronizer.MapGenerationCount)
+                MapVote? myVote = null;
+                try
+                {
+                    if (mapSync._votes is { } mapVotes && mySeat < mapVotes.Count)
+                    {
+                        myVote = mapSync.GetVote(me);
+                    }
+                }
+                catch { }
+                if (myVote.HasValue && myVote.Value.mapGenerationCount == mapSync.MapGenerationCount)
                 {
                     r.Note = "waiting map votes";
                     return false;
@@ -472,19 +484,25 @@ public sealed class Scanner
         if (ev != null && run.CurrentRoom is EventRoom)
         {
             EventSynchronizer? evSync = rm.EventSynchronizer;
-            EventModel? model = evSync?.GetEventForPlayer(me);
+            EventModel? model = null;
+            try
+            {
+                model = evSync?.GetEventForPlayer(me);
+            }
+            catch { }
             if (model == null)
             {
                 r.Note = "event loading";
                 return false;
             }
-            bool sharedEvent = isMp && evSync != null && evSync.IsShared;
+            bool sharedEvent = isMp && evSync?._canonicalEvent != null && evSync._canonicalEvent.IsShared;
             if ((!isMp || sharedEvent) && evSync?._pendingOptionTasks != null && evSync._pendingOptionTasks.Exists(t => !t.IsCompleted))
             {
                 r.Note = "event option running";
                 return false;
             }
-            if (sharedEvent && !model.IsFinished && evSync!.GetPlayerVote(me).HasValue)
+            if (sharedEvent && !model.IsFinished
+                && evSync!._playerVotes is { } evVotes && mySeat < evVotes.Count && evVotes[mySeat].HasValue)
             {
                 r.Note = "waiting event votes";
                 return false;
@@ -573,7 +591,15 @@ public sealed class Scanner
         NMerchantRoom? merchant = nrun.MerchantRoom;
         if (merchant != null && run.CurrentRoom is MerchantRoom)
         {
-            var inv = rm.MerchantSynchronizer?.GetInventoryFor(me);
+            MerchantInventory? inv = null;
+            try
+            {
+                if (rm.MerchantSynchronizer is { } merchSync && merchSync._inventories is { } invs && mySeat < invs.Count)
+                {
+                    inv = merchSync.GetInventoryFor(me);
+                }
+            }
+            catch { }
             if (inv == null)
             {
                 r.Note = "shop loading";
@@ -642,8 +668,9 @@ public sealed class Scanner
             }
             if (isMp && relicSync != null)
             {
-                TreasureRoomRelicSynchronizer.PlayerVote? myVote = relicSync.GetPlayerVote(me);
-                if (myVote?.voteReceived == true || relicSync._predictedVote?.voteReceived == true)
+                bool localVoted = relicSync._predictedVote?.voteReceived == true
+                    || (relicSync._votes is { } relicVotes && mySeat < relicVotes.Count && relicVotes[mySeat]?.voteReceived == true);
+                if (localVoted)
                 {
                     r.Note = "waiting treasure votes";
                     return false;

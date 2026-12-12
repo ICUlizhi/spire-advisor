@@ -37,15 +37,15 @@ public sealed partial class ObsEncoder
         }
         IReadOnlySet<CardTag> held = MelodyCmd.Walk(p, null).Held;
         int bits = 0;
-        if (held.Contains(CardTag.Wah))
+        if (Sts2Compat.HasMelody(p, CardTag.Wah))
         {
             bits |= 1;
         }
-        if (held.Contains(CardTag.Cho))
+        if (Sts2Compat.HasMelody(p, CardTag.Cho))
         {
             bits |= 2;
         }
-        if (held.Contains(CardTag.Ki))
+        if (Sts2Compat.HasMelody(p, CardTag.Ki))
         {
             bits |= 4;
         }

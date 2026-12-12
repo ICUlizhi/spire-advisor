@@ -573,13 +573,13 @@ public static class RoomDecisions
     {
         context.BeginPage(ev);
         context.SeatVotes.Clear();
-        if (run != null && run.Players.Count > 1 && sync != null && sync.IsShared)
+        if (run != null && run.Players.Count > 1 && sync?._canonicalEvent != null && sync._canonicalEvent.IsShared)
         {
             for (int s = 0; s < run.Players.Count; s++)
             {
                 try
                 {
-                    uint? vote = sync.GetPlayerVote(run.Players[s]);
+                    uint? vote = sync._playerVotes is { } pv && s < pv.Count ? pv[s] : null;
                     context.SeatVotes.Add(vote.HasValue ? (int)vote.Value : -1);
                 }
                 catch

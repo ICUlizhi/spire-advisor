@@ -40,9 +40,9 @@ if [ ! -f "$RELEASE_INFO" ]; then
     echo "Error: missing $RELEASE_INFO" >&2
     exit 1
 fi
-if ! grep -Eq '"version"[[:space:]]*:[[:space:]]*"v0\.114\.0"' "$RELEASE_INFO"; then
-    echo "Error: local SlayTheSpire2.app is not v0.114.0 (found: $(grep '"version"' "$RELEASE_INFO" || true))." >&2
-    echo "Switch Slay the Spire 2 to the Steam 'beta' branch (v0.114.0) first." >&2
+if ! grep -Eq '"version"[[:space:]]*:[[:space:]]*"v0\.(114|115)\.[0-9]+"' "$RELEASE_INFO"; then
+    echo "Error: local SlayTheSpire2.app is not v0.114.x/v0.115.x (found: $(grep '"version"' "$RELEASE_INFO" || true))." >&2
+    echo "Switch Slay the Spire 2 to the Steam 'beta' branch (v0.114.0 / v0.115.0) first." >&2
     exit 1
 fi
 
