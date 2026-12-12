@@ -1178,7 +1178,10 @@ def extract_tactical_facts(
             orb_cap = int(seat[int(S.SeatCol.ORB_CAPACITY)])
             if orb_cap > 0:
                 combat_info["orb_capacity"] = orb_cap
-                combat_info["orb_count"] = len(_tbl(frame, int(S.Table.ORBS)))
+                orbs_tbl = _tbl(frame, int(S.Table.ORBS))
+                combat_info["orb_count"] = (
+                    int((orbs_tbl[:, int(S.OrbCol.SEAT)] == acting).sum()) if len(orbs_tbl) > 0 else 0
+                )
 
         # Foe table + FoeCalc6
         creatures = _tbl(frame, int(S.Table.CREATURES))
@@ -1247,7 +1250,8 @@ def extract_tactical_facts(
                 orow = int(fc_tbl[i, int(S.ForecastCol.OWNER_ROW)])
                 if orow not in foe_names:
                     continue
-                dmg = int(fc_tbl[i, int(S.ForecastCol.DMG_SEAT0)])
+                dmg_col = int(S.ForecastCol.DMG_SEAT0) + (acting if 0 <= acting < 4 else 0)
+                dmg = int(fc_tbl[i, dmg_col])
                 hits = max(1, int(fc_tbl[i, int(S.ForecastCol.HITS)]))
                 total_dmg = dmg * hits if dmg > 0 else 0
                 prob_raw = int(fc_tbl[i, int(S.ForecastCol.PROB)])
@@ -1568,6 +1572,8 @@ def compute_step_review(
     cur_frame: Frame,
     cur_resp: Mapping[str, Any],
     prev_action: int,
+    *,
+    force_stochastic: bool = False,
 ) -> dict[str, Any] | None:
     """Grade the human player's previous move against SpireNet's distribution and realized EV shift."""
     if prev is None or prev_action < 0 or prev.top_row < 0:
@@ -1618,7 +1624,8 @@ def compute_step_review(
         int(S.Kind.CRYSTAL),
     )
     stochastic = (
-        verb in (int(S.Verb.END_TURN), int(S.Verb.CRYSTAL_CLICK), int(S.Verb.USE_POTION))
+        force_stochastic
+        or verb in (int(S.Verb.END_TURN), int(S.Verb.CRYSTAL_CLICK), int(S.Verb.USE_POTION))
         or (verb == int(S.Verb.PLAY_CARD) and prev.action_is_draw.get(prev_action, False))
         or (prev.in_combat != cur_in_combat)
         or (same_combat and cur_turn > prev.turn)

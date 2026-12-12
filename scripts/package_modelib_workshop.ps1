@@ -61,6 +61,7 @@ $requiredDistFiles = @(
     'runner\launch.ps1',
     'runner\launch.sh',
     'runner\infer.py',
+    'runner\multiseat.py',
     'runner\ux_guard.py',
     'runner\mirror_probe.py',
     'runner\requirements.txt',

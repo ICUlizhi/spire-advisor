@@ -49,5 +49,5 @@
 [h2]🛡️ Fair-Play & Safety[/h2]
 [list]
 [*][b]Strict Public-Information Boundary[/b]: Reads only state visible on screen — never reads draw order, RNG seeds, or unrevealed rooms.
-[*][b]Zero Rule / Save Modification[/b]: Settings, models, and logs live outside the game save directory. Singleplayer only.
+[*][b]Zero Rule / Save Modification[/b]: Settings, models, and logs live outside the game save directory. Supports singleplayer and 2–4 player co-op using only the local seat's visible information; auto-restart remains singleplayer-only.
 [/list]

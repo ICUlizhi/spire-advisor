@@ -807,7 +807,7 @@ public static class LearningCoach
 
             if (top.HasValue && top.Value.Verb == Verb.PlayCard && d.Episode?.Run != null)
             {
-                PlayerCombatState? pcs = d.Episode.Run.Players[0].PlayerCombatState;
+                PlayerCombatState? pcs = LocalPlayer.ForDecision(d, out _)?.PlayerCombatState;
                 int remE = Math.Max(0, (pcs?.Energy ?? 0) - EnergyCost(top.Value.Source.Card));
                 string follow = FollowUpCards(pcs, top.Value.Source.Card, remE);
                 if (follow.Length > 0) sb.AppendLine("▸ " + follow);
@@ -876,11 +876,11 @@ public static class LearningCoach
         IReadOnlyList<string> labels,
         bool zh)
     {
-        if (run == null || run.Players.Count == 0)
+        Player? player = LocalPlayer.ForDecision(d, out _);
+        if (run == null || player == null)
         {
             return zh ? "开始一局后会分析当前构筑与卡手率。" : "Build & brick diagnostics appear once a run starts.";
         }
-        Player player = run.Players[0];
         StringBuilder sb = new StringBuilder();
 
         if (facts?["deck"] is JsonObject dk)
@@ -993,10 +993,22 @@ public static class LearningCoach
         StringBuilder sb = new StringBuilder();
         sb.AppendLine($"Decision: {Labels.Kind(d.Kind)}");
 
-        if (run != null && run.Players.Count > 0)
+        Player? localPlayer = LocalPlayer.ForDecision(d, out int localSeat);
+        if (run != null && localPlayer != null)
         {
-            Player p = run.Players[0];
+            Player p = localPlayer;
             sb.AppendLine($"Run: Character={Labels.CharacterName(p.Character.Id.Entry)}, Act={run.CurrentActIndex + 1}, Floor={run.TotalFloor}, Ascension={run.AscensionLevel}, HP={p.Creature.CurrentHp}/{p.Creature.MaxHp}, Gold={p.Gold}");
+            if (run.Players.Count > 1)
+            {
+                var mates = new List<string>();
+                for (int si = 0; si < run.Players.Count; si++)
+                {
+                    if (si == localSeat) continue;
+                    Player m = run.Players[si];
+                    mates.Add($"Seat{si + 1}:{Labels.CharacterName(m.Character?.Id.Entry)}({m.Creature.CurrentHp}/{m.Creature.MaxHp}HP)");
+                }
+                sb.AppendLine($"Multiplayer: {run.Players.Count}P co-op (local=Seat{localSeat + 1}, advised by solo-trained weights; teammates: {string.Join(", ", mates)})");
+            }
             if (facts?["run"] is JsonObject rf)
             {
                 string boss = rf["boss"]?.GetValue<string>() ?? "";
@@ -1047,9 +1059,9 @@ public static class LearningCoach
             cardGlossary[name] = desc;
         }
 
-        if (d.Context is CombatContext cc && run != null && run.Players.Count > 0)
+        if (d.Context is CombatContext cc && run != null && localPlayer != null)
         {
-            Player p = run.Players[0];
+            Player p = localPlayer;
             PlayerCombatState? pcs = p.PlayerCombatState;
             sb.AppendLine($"Combat: Turn={cc.State.RoundNumber}, Energy={pcs?.Energy}/{pcs?.MaxEnergy}, Block={p.Creature.Block}");
             string pPowers = FormatPowers(p.Creature);
@@ -1225,8 +1237,10 @@ public static class LearningCoach
             {
                 int row = ReadInt(a?["row"], -1);
                 bool banned = a?["banned"]?.GetValue<bool>() == true;
+                bool allyOnly = a?["ally_only"]?.GetValue<bool>() == true;
                 double pr = ReadDouble(a?["prob"]);
-                sb.AppendLine($"  - {LabelFor(row, labels, "?")}: prob={pr * 100:0.0}%, Δlogit={ReadDouble(a?["delta_logit"]):+0.00;-0.00;0.00}" + (banned ? " [BANNED]" : ""));
+                string flagsStr = (banned ? " [BANNED]" : "") + (allyOnly ? " [ALLY-ONLY: unranked by solo weights]" : "");
+                sb.AppendLine($"  - {LabelFor(row, labels, "?")}: prob={pr * 100:0.0}%, Δlogit={ReadDouble(a?["delta_logit"]):+0.00;-0.00;0.00}{flagsStr}");
             }
         }
         sb.AppendLine($"SpireNetScalars: P(Win)={(ReadNullableDouble(reply["pwin"]) is double pwS ? $"{pwS * 100:0.0}%" : "?")}, V={ReadNullableDouble(reply["value"])?.ToString("+0.000;-0.000;0.000") ?? "?"}, PostCombatHP={(ReadNullableDouble(reply["hp_pred"]) is double hpS ? $"{hpS * 100:0.0}%" : "n/a")}, FloorsLeft={ReadNullableDouble(reply["floors_pred"])?.ToString("0.0") ?? "?"}");
@@ -1360,8 +1374,8 @@ public static class LearningCoach
     private static string CardBuildRelation(RunState? run, CardModel card)
     {
         bool zh = Labels.Chinese;
-        if (run == null) return Labels.Card(card);
-        Player player = run.Players[0];
+        Player? player = LocalPlayer.Resolve(run, out _);
+        if (run == null || player == null) return Labels.Card(card);
         foreach (ArchetypeRule rule in Rules)
         {
             bool setup = Matches(card, rule.Setup);
