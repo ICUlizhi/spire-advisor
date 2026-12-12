@@ -975,7 +975,7 @@ public sealed class AdvisorLoop : IDisposable
                     ? _autoPlayWarning
                     : (!string.IsNullOrEmpty(_autoPlay.LobbyStatusText) ? _autoPlay.LobbyStatusText : readyText);
                 _hud.SetStatus(statusText);
-                _hud.SetQuickActions(null);
+                SyncNoRunQuickActions();
             }
             _hud.SetContext("");
             _hud.ClearRows();
@@ -1433,11 +1433,62 @@ public sealed class AdvisorLoop : IDisposable
         RenderLearning();
     }
 
+    private void ToggleMpHostBotQuick()
+    {
+        bool start = !(_autoPlay.Enabled && _autoPlay.MpHost);
+        if (start)
+        {
+            _cfg.AutoplayMpHost = true;
+            _cfg.Save(_configPath);
+            _autoPlay.ApplyConfig(_cfg);
+            _autoPlay.Enabled = true;
+            _autoPlay.ResetPending();
+            _autoPlayWarning = "";
+            _autoPlayMismatchPaused = IsSevereCharacterMismatch();
+            Log.Info("hud quick-action -> MP Auto-Host Bot ON");
+        }
+        else
+        {
+            _autoPlay.Enabled = false;
+            _autoPlay.ResetPending();
+            _autoPlayWarning = "";
+            _autoPlayMismatchPaused = false;
+            Log.Info("hud quick-action -> MP Auto-Host Bot OFF");
+        }
+        RefreshBackgroundGuard();
+        _settings.RefreshFromConfig();
+        UpdateHeaderModel();
+        UpdateMismatchWarning();
+        SyncNoRunQuickActions();
+        _nextScan = 0;
+    }
+
+    private void SyncNoRunQuickActions()
+    {
+        if (_shownState != ScanState.NoRun || !_client.Connected)
+        {
+            return;
+        }
+        bool zh = Labels.Chinese;
+        bool active = _autoPlay.Enabled && _autoPlay.MpHost;
+        string label = active
+            ? (zh ? "⏹ 停止联机陪练托管" : "⏹ Stop MP Auto-Host")
+            : (zh ? "▶ 开启联机自动建房陪练" : "▶ Start MP Auto-Host Bot");
+        _hud.SetQuickActions(new (string, Action)[] { (label, ToggleMpHostBotQuick) });
+    }
+
     private void ConnectionStatus(string? busy)
     {
         if (_client.Connected)
         {
-            _hud.SetQuickActions(null);
+            if (_shownState == ScanState.NoRun)
+            {
+                SyncNoRunQuickActions();
+            }
+            else
+            {
+                _hud.SetQuickActions(null);
+            }
             string? status = busy;
             if (string.IsNullOrEmpty(status))
             {

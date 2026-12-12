@@ -201,44 +201,7 @@ public sealed class SettingsPanel
         body.AddThemeConstantOverride("separation", (int)(6 * _scale));
         _scroll.AddChild(body);
 
-        // ---- Section 0: Model Selection (Auto / Manual) ----
-        _modelAutoActiveStyle = MakeStyle(new Color(Hud.Good, 0.20f), new Color(Hud.Good, 0.82f), 6, 8, 4);
-        _modelManualActiveStyle = MakeStyle(new Color(Hud.Gold, 0.22f), new Color(Hud.Gold, 0.90f), 6, 8, 4);
-        _modelMismatchActiveStyle = MakeStyle(new Color(Hud.Bad, 0.20f), new Color(Hud.Bad, 0.85f), 6, 8, 4);
-        _modelIdleStyle = MakeStyle(new Color(1f, 1f, 1f, 0.05f), new Color(Hud.GoldDim, 0.40f), 6, 8, 4);
-        _modelHoverStyle = MakeStyle(new Color(Hud.Gold, 0.16f), new Color(Hud.Gold, 0.78f), 6, 8, 4);
-        _modelFailedStyle = MakeStyle(new Color(Hud.Bad, 0.10f), new Color(Hud.Bad, 0.45f), 6, 8, 4);
-
-        AddSectionHeader(body, zh ? "模型选择（自动按角色 / 手动指定）" : "Model Selection (Auto / Manual)");
-
-        HBoxContainer modelHeadRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-        modelHeadRow.AddThemeConstantOverride("separation", (int)(6 * _scale));
-        body.AddChild(modelHeadRow);
-
-        _modelInfoLabel = MakeLabel(modelHeadRow, zh ? "当前模型: 读取中…" : "Active model: loading…", 12, Hud.Cream);
-        _modelInfoLabel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        _modelInfoLabel.ClipText = true;
-        _modelInfoLabel.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
-
-        Button refreshModelsBtn = MakeButton(modelHeadRow, zh ? "🔄 刷新列表" : "🔄 Refresh", 12, new Color(1f, 1f, 1f, 0.06f), new Color(Hud.GoldDim, 0.60f), Hud.Cream);
-        refreshModelsBtn.Pressed += () => RefreshModelsRequested?.Invoke();
-
-        _modelWarnLabel = MakeLabel(body, "", 12, Hud.Mid, bold: true);
-        _modelWarnLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
-        _modelWarnLabel.Visible = false;
-
-        _modelListBox = new VBoxContainer
-        {
-            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-            MouseFilter = Control.MouseFilterEnum.Ignore,
-        };
-        _modelListBox.AddThemeConstantOverride("separation", (int)(4 * _scale));
-        body.AddChild(_modelListBox);
-
-        _modelEmptyLabel = MakeLabel(body, zh ? "模型目录暂无 .pt 文件，请放入权重后点击「刷新列表」" : "No .pt files found; add weights and click Refresh", 12, Hud.Muted);
-        _modelEmptyLabel.Visible = false;
-
-        // ---- Section 1: Quick Toggles ----
+        // ---- Section 0: Quick Toggles (kept at top so key controls are visible without scrolling) ----
         AddSectionHeader(body, zh ? "功能开关" : "Feature Toggles");
         HBoxContainer toggleRow1 = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         toggleRow1.AddThemeConstantOverride("separation", (int)(8 * _scale));
@@ -256,22 +219,6 @@ public sealed class SettingsPanel
             () => _cfg.AssistClickEnabled,
             v => { _cfg.AssistClickEnabled = v; NotifyChanged(immediateSave: true); });
 
-        HBoxContainer toggleRow2 = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-        toggleRow2.AddThemeConstantOverride("separation", (int)(8 * _scale));
-        body.AddChild(toggleRow2);
-
-        AddTogglePill(toggleRow2, zh ? "结算后自动开新局" : "Auto-Restart After Run",
-            () => _cfg.AutoplayAutoRestart,
-            v => { _cfg.AutoplayAutoRestart = v; NotifyChanged(immediateSave: true); });
-
-        AddTogglePill(toggleRow2, zh ? "自动运行时后台保活" : "Background Keep-Alive",
-            () => _cfg.BackgroundKeepAlive,
-            v => { _cfg.BackgroundKeepAlive = v; NotifyChanged(immediateSave: true); });
-
-        AddTogglePill(toggleRow2, zh ? "顶栏实时胜率" : "Top-Bar Win Rate",
-            () => _cfg.ShowTopbarWinrate,
-            v => { _cfg.ShowTopbarWinrate = v; NotifyChanged(immediateSave: true); });
-
         HBoxContainer toggleRowMp = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         toggleRowMp.AddThemeConstantOverride("separation", (int)(8 * _scale));
         body.AddChild(toggleRowMp);
@@ -287,6 +234,22 @@ public sealed class SettingsPanel
         mpHint.VerticalAlignment = VerticalAlignment.Center;
         mpHint.ClipText = true;
         mpHint.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+
+        HBoxContainer toggleRow2 = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        toggleRow2.AddThemeConstantOverride("separation", (int)(8 * _scale));
+        body.AddChild(toggleRow2);
+
+        AddTogglePill(toggleRow2, zh ? "结算后自动开新局" : "Auto-Restart After Run",
+            () => _cfg.AutoplayAutoRestart,
+            v => { _cfg.AutoplayAutoRestart = v; NotifyChanged(immediateSave: true); });
+
+        AddTogglePill(toggleRow2, zh ? "自动运行时后台保活" : "Background Keep-Alive",
+            () => _cfg.BackgroundKeepAlive,
+            v => { _cfg.BackgroundKeepAlive = v; NotifyChanged(immediateSave: true); });
+
+        AddTogglePill(toggleRow2, zh ? "顶栏实时胜率" : "Top-Bar Win Rate",
+            () => _cfg.ShowTopbarWinrate,
+            v => { _cfg.ShowTopbarWinrate = v; NotifyChanged(immediateSave: true); });
 
         HBoxContainer toggleRow3 = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         toggleRow3.AddThemeConstantOverride("separation", (int)(8 * _scale));
@@ -326,7 +289,7 @@ public sealed class SettingsPanel
             dlModels.Pressed += _server.OpenDownloadPage;
         }
 
-        // Auto-restart target character & ascension (default: follow last played run)
+        // Auto-restart / MP Auto-Host target character & ascension (default: follow last played run)
         HBoxContainer restartRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         restartRow.AddThemeConstantOverride("separation", (int)(8 * _scale));
         body.AddChild(restartRow);
@@ -366,6 +329,43 @@ public sealed class SettingsPanel
                 NotifyChanged(immediateSave: true);
             },
             idx => idx == 0 ? (zh ? "跟随上局" : "Follow Last") : $"A{idx - 1}");
+
+        // ---- Section 1: Model Selection (Auto / Manual) ----
+        _modelAutoActiveStyle = MakeStyle(new Color(Hud.Good, 0.20f), new Color(Hud.Good, 0.82f), 6, 8, 4);
+        _modelManualActiveStyle = MakeStyle(new Color(Hud.Gold, 0.22f), new Color(Hud.Gold, 0.90f), 6, 8, 4);
+        _modelMismatchActiveStyle = MakeStyle(new Color(Hud.Bad, 0.20f), new Color(Hud.Bad, 0.85f), 6, 8, 4);
+        _modelIdleStyle = MakeStyle(new Color(1f, 1f, 1f, 0.05f), new Color(Hud.GoldDim, 0.40f), 6, 8, 4);
+        _modelHoverStyle = MakeStyle(new Color(Hud.Gold, 0.16f), new Color(Hud.Gold, 0.78f), 6, 8, 4);
+        _modelFailedStyle = MakeStyle(new Color(Hud.Bad, 0.10f), new Color(Hud.Bad, 0.45f), 6, 8, 4);
+
+        AddSectionHeader(body, zh ? "模型选择（自动按角色 / 手动指定）" : "Model Selection (Auto / Manual)");
+
+        HBoxContainer modelHeadRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        modelHeadRow.AddThemeConstantOverride("separation", (int)(6 * _scale));
+        body.AddChild(modelHeadRow);
+
+        _modelInfoLabel = MakeLabel(modelHeadRow, zh ? "当前模型: 读取中…" : "Active model: loading…", 12, Hud.Cream);
+        _modelInfoLabel.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _modelInfoLabel.ClipText = true;
+        _modelInfoLabel.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+
+        Button refreshModelsBtn = MakeButton(modelHeadRow, zh ? "🔄 刷新列表" : "🔄 Refresh", 12, new Color(1f, 1f, 1f, 0.06f), new Color(Hud.GoldDim, 0.60f), Hud.Cream);
+        refreshModelsBtn.Pressed += () => RefreshModelsRequested?.Invoke();
+
+        _modelWarnLabel = MakeLabel(body, "", 12, Hud.Mid, bold: true);
+        _modelWarnLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        _modelWarnLabel.Visible = false;
+
+        _modelListBox = new VBoxContainer
+        {
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+        };
+        _modelListBox.AddThemeConstantOverride("separation", (int)(4 * _scale));
+        body.AddChild(_modelListBox);
+
+        _modelEmptyLabel = MakeLabel(body, zh ? "模型目录暂无 .pt 文件，请放入权重后点击「刷新列表」" : "No .pt files found; add weights and click Refresh", 12, Hud.Muted);
+        _modelEmptyLabel.Visible = false;
 
         AddSectionHeader(body, zh ? "学习模式 / Kimi 高阶教练" : "Learning Mode / Kimi Coach");
         Label? privacy = null;
