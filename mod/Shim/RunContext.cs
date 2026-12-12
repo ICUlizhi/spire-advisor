@@ -6,7 +6,7 @@ using MegaCrit.Sts2.Core.Runs;
 namespace SpireHost.Driver;
 
 // The members of the host's RunContext / EpisodeCounters that the encoder (HostSrc, unmodified) reads, implemented for
-// the real client. Decisions use the local seat; unused host-side multi-seat query methods remain unsupported.
+// the real client (both single-seat and 2-4P multiplayer co-op runs).
 
 /// <summary>Public win history (obs O3, GLOBAL 44-48): the host counts CombatManager.CombatWon; see SpireAdvisor.Game.WinHistory.</summary>
 public sealed class EpisodeCounters
@@ -40,7 +40,13 @@ public sealed class RunContext
     /// <summary>The local player's potion popup view.</summary>
     public bool IsPotionQueued(PotionModel potion) => potion.IsQueued;
 
-    public DecisionKind SeatScreen(int seat) => throw new NotSupportedException("Host multi-seat seat queries are unavailable in the real client");
+    /// <summary>
+    /// Teammate screen kind for multi-seat GLOBAL 52-55. The advisor projects multi-seat frames to solo ego
+    /// perspective on the server (zeroing SEAT_SCREEN0..3 / SEAT_STATUS0..3), so returning constant defaults avoids
+    /// both NotSupportedException crashes and spurious frame-hash churn when teammates toggle screens or votes.
+    /// </summary>
+    public DecisionKind SeatScreen(int seat) => DecisionKind.None;
 
-    public int SeatStatusBits(int seat) => throw new NotSupportedException("Host multi-seat seat queries are unavailable in the real client");
+    /// <summary>Teammate public status bits for multi-seat GLOBAL 56-59 (zeroed during solo-weight projection).</summary>
+    public int SeatStatusBits(int seat) => 0;
 }

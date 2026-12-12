@@ -323,17 +323,32 @@ def project_multiseat_for_infer(frame: Frame, *, vocab: Any | None = None) -> So
             kept_orig_acts.append(ai)
 
     # Extreme safety fallback: if ALL actions in the frame target teammates, keep referenced
-    # teammate creatures/seats so we never emit a 0-action frame.
+    # teammate creatures/seats so we never emit a 0-action frame, while preserving exact
+    # SEATS <-> CREATURES.SEAT consistency (0 <= CREATURES.SEAT < N_SEATS).
     fallback_keep_all = len(kept_orig_acts) == 0 and len(orig_acts) > 0
     if fallback_keep_all:
         kept_orig_acts = list(range(len(orig_acts)))
         ally_only_acts = []
 
+    kept_seat_orig: list[int] = [s_me]
+    if fallback_keep_all:
+        seen_seats: set[int] = {s_me}
+        for ts in _detect_mend_target_seats(orig_acts, orig_opts, vocab, s_me, n_orig_seats):
+            if ts not in seen_seats and len(kept_seat_orig) < 4:
+                seen_seats.add(ts)
+                kept_seat_orig.append(ts)
+        for r in range(len(orig_cre)):
+            if r not in solo_cre_set and r in action_cre_refs:
+                ts = int(orig_cre[r, int(S.CreatureCol.SEAT)])
+                if 0 <= ts < n_orig_seats and ts not in seen_seats and len(kept_seat_orig) < 4:
+                    seen_seats.add(ts)
+                    kept_seat_orig.append(ts)
+    seat_map: dict[int, int] = {old_s: new_s for new_s, old_s in enumerate(kept_seat_orig)}
+
     # 2. CREATURES: keep acting player, acting player's pets (e.g. Osty), and all enemies.
     #    Only include teammate creatures in the extreme fallback where every action targets teammates.
     cre_map: dict[int, int] = {}
     cre_rows: list[np.ndarray] = []
-    next_ally_seat = 1
     ally_pos = 0
     enemy_pos = 0
     for r in range(len(orig_cre)):
@@ -352,8 +367,7 @@ def project_multiseat_for_infer(frame: Frame, *, vocab: Any | None = None) -> So
             new_seat = -1
         elif fallback_keep_all and r in action_cre_refs:
             keep = True
-            new_seat = min(next_ally_seat, 3)
-            next_ally_seat += 1
+            new_seat = seat_map.get(seat, 0)
         if not keep:
             continue
         row = orig_cre[r].copy()
@@ -372,10 +386,7 @@ def project_multiseat_for_infer(frame: Frame, *, vocab: Any | None = None) -> So
         cre_rows.append(row)
     creatures = _stack_or_empty(cre_rows, int(S.N_COLS[t_cre]))
 
-    # 3. SEATS: keep acting seat as seat 0 (only include MEND targets in extreme fallback).
-    mend_targets = _detect_mend_target_seats(orig_acts, orig_opts, vocab, s_me, n_orig_seats) if fallback_keep_all else []
-    kept_seat_orig = [s_me, *mend_targets]
-    seat_map: dict[int, int] = {old_s: new_s for new_s, old_s in enumerate(kept_seat_orig)}
+    # 3. SEATS: keep acting seat as seat 0 (plus any kept teammate seats in extreme fallback).
     seat_rows: list[np.ndarray] = []
     for new_s, old_s in enumerate(kept_seat_orig):
         if old_s < len(orig_seats):

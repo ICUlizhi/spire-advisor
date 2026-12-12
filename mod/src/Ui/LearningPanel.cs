@@ -191,7 +191,7 @@ public sealed class LearningPanel
         _reExplainBtn = MakeButton(intentTools, zh ? "↻ 反事实/因果归因" : "↻ Deep Explain", Hud.Good);
         _reExplainBtn.Pressed += () => DeepExplainRequested?.Invoke();
         _copyIntentBtn = MakeButton(intentTools, zh ? "📋 复制" : "📋 Copy", Hud.Cream);
-        _copyIntentBtn.Pressed += () => CopyToClipboard(_intentLabel.Text, _copyIntentBtn);
+        _copyIntentBtn.Pressed += () => CopyToClipboard(_intentLabel?.Text ?? "", _copyIntentBtn);
         _compareBar = new HFlowContainer
         {
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
@@ -266,7 +266,7 @@ public sealed class LearningPanel
         _kimiDivBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
         _kimiDivBtn.Pressed += () => KimiReviewRequested?.Invoke(ActiveReviewTarget, null);
         _copyKimiBtn = MakeButton(kimiRow2, zh ? "📋 复制" : "📋 Copy", Hud.Cream);
-        _copyKimiBtn.Pressed += () => CopyToClipboard(_kimiText.Text, _copyKimiBtn);
+        _copyKimiBtn.Pressed += () => CopyToClipboard(_kimiText?.Text ?? "", _copyKimiBtn);
         Button settingsBtn = MakeButton(kimiRow2, zh ? "⚙ Token (F11)" : "⚙ Token (F11)", Hud.Cream);
         settingsBtn.Pressed += () => OpenSettingsRequested?.Invoke();
 

@@ -934,6 +934,262 @@ class TestMultiseatProjection(unittest.TestCase):
         self.assertEqual(rex["alt_row"], 2)
         self.assertEqual([c["row"] for c in rex["counterfactuals"]], [-1, 5, 0])
 
+    def test_combat_ally_only_fallback_preserves_seats_and_creatures_invariant(self) -> None:
+        f = _build_combat_frame(
+            self.vocab,
+            self.catalog_hash,
+            n_seats=4,
+            my_seat=2,
+            my_char="SILENT",
+            with_trailers=False,
+        )
+        # Replace all actions with ally-only actions targeting teammates on seats 0 and 3
+        tables = [np.array(t, dtype=np.int32, copy=True) for t in f.tables]
+        seats = tables[int(S.Table.SEATS)]
+        my_pot_row = int(
+            np.flatnonzero(tables[int(S.Table.POTIONS)][:, int(S.PotionCol.SEAT)] == 2)[0]
+        )
+        acts = np.full((2, int(S.N_COLS[int(S.Table.ACTIONS)])), -1, dtype=np.int32)
+        for idx, ts in enumerate((0, 3)):
+            acts[idx, int(S.ActionCol.VERB)] = int(S.Verb.USE_POTION)
+            acts[idx, int(S.ActionCol.SEAT)] = 2
+            acts[idx, int(S.ActionCol.SRC_TABLE)] = int(S.Table.POTIONS)
+            acts[idx, int(S.ActionCol.SRC_ROW)] = my_pot_row
+            acts[idx, int(S.ActionCol.TGT_ROW)] = int(seats[ts, int(S.SeatCol.CREATURE_ROW)])
+            acts[idx, int(S.ActionCol.AUX)] = 0
+            acts[idx, int(S.ActionCol.FLAGS)] = 0
+        tables[int(S.Table.ACTIONS)] = acts
+        f_ally = _pack_frame(vocab=self.vocab, catalog_hash=self.catalog_hash, gvals=f.gvals, tables=tables)
+
+        proj = project_multiseat_for_infer(f_ally, vocab=self.vocab)
+        pf = proj.frame
+        self.assertEqual(frame_problems(pf), [])
+        self.assertEqual(proj.ally_only_orig, ())
+        self.assertEqual(pf.n_actions, 2)
+        # Must keep acting seat (2 -> 0) plus the 2 referenced teammate seats (0 -> 1, 3 -> 2)
+        self.assertEqual(pf.n_seats, 3)
+        out_seats = pf.table(S.Table.SEATS)
+        out_cre = pf.table(S.Table.CREATURES)
+        for r in range(len(out_cre)):
+            if int(out_cre[r, int(S.CreatureCol.KIND)]) != int(S.CreatureKind.ENEMY):
+                cs = int(out_cre[r, int(S.CreatureCol.SEAT)])
+                self.assertGreaterEqual(cs, 0)
+                self.assertLess(cs, pf.n_seats)
+                self.assertEqual(int(out_seats[cs, int(S.SeatCol.CREATURE_ROW)]), r)
+
+    def test_legacy_rf795_20_table_4p_projection(self) -> None:
+        f_full = _build_combat_frame(
+            self.vocab,
+            self.catalog_hash,
+            n_seats=4,
+            my_seat=3,
+            my_char="SILENT",
+            with_trailers=True,
+        )
+        # Re-pack with ONLY the 4 legacy rf=795 trailers (Tables 16..19)
+        extras_legacy = [
+            (int(S.FORECAST_TABLE), np.array(f_full.forecast, dtype=np.int32)),
+            (int(S.TURN_TABLE), np.array(f_full.turn, dtype=np.int32)),
+            (int(S.FOE_TABLE), np.array(f_full.foe, dtype=np.int32)),
+            (int(S.ROUTE_TABLE), np.zeros((0, int(S.ROUTE_N_COLS)), dtype=np.int32)),
+        ]
+        f_795 = _pack_frame(
+            vocab=self.vocab,
+            catalog_hash=self.catalog_hash,
+            gvals=f_full.gvals,
+            tables=[np.array(t, dtype=np.int32) for t in f_full.tables],
+            extra_trailers=extras_legacy,
+        )
+        self.assertEqual(int(f_795.header[int(S.H.N_TABLES)]), 20)
+        proj = project_multiseat_for_infer(f_795, vocab=self.vocab)
+        pf = proj.frame
+        self.assertEqual(frame_problems(pf), [])
+        self.assertEqual(int(pf.header[int(S.H.N_TABLES)]), 20)
+        self.assertEqual(pf.n_seats, 1)
+        self.assertIsNotNone(pf.forecast)
+        self.assertEqual(int(pf.forecast[0, int(S.ForecastCol.DMG_SEAT0)]), 11)
+        self.assertEqual(int(pf.forecast[0, int(S.ForecastCol.DMG_SEAT0) + 3]), -1)
+
+    def test_shop_4p_potion_counterfactual_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp)
+            si_ckpt = mdir / "SILENT-test-ema.pt"
+            _save_tiny_ckpt(si_ckpt, self.vocab, self.catalog, "SILENT", seed=33)
+            eng = AdvisorEngine(si_ckpt, device="cpu", vocab_dir=_REPO_DIR / "vocab")
+
+            g = np.zeros(int(S.GLOBAL_LEN), dtype=np.int32)
+            g[int(S.G.KIND)] = int(S.Kind.SHOP)
+            g[int(S.G.N_SEATS)] = 4
+            g[int(S.G.VIEW_MODE)] = 1
+            g[int(S.G.VIEW_SEAT)] = 2
+            g[int(S.G.ACTING_SEAT)] = 2
+            g[int(S.G.PLAYERS_ALIVE)] = 4
+            tables = [np.zeros((0, int(S.N_COLS[t])), dtype=np.int32) for t in range(int(S.N_TABLES))]
+            seats = np.zeros((4, int(S.N_COLS[int(S.Table.SEATS)])), dtype=np.int32)
+            for s in range(4):
+                seats[s, int(S.SeatCol.SEAT)] = s
+                seats[s, int(S.SeatCol.CHARACTER_ID)] = self.vocab.categories["character"].index["SILENT"]
+                seats[s, int(S.SeatCol.CREATURE_ROW)] = -1
+                seats[s, int(S.SeatCol.PRIVATE_VISIBLE)] = 1 if s == 2 else 0
+                seats[s, int(S.SeatCol.ALIVE)] = 1
+                seats[s, int(S.SeatCol.HP)] = 60
+                seats[s, int(S.SeatCol.MAX_HP)] = 70
+                seats[s, int(S.SeatCol.GOLD)] = 250
+                seats[s, int(S.SeatCol.POTION_SLOTS)] = 3
+            # Owned deck card + offered shop card + offered shop potion
+            cards = np.zeros((2, int(S.N_COLS[int(S.Table.CARDS)])), dtype=np.int32)
+            for idx_c in range(2):
+                cards[idx_c, int(S.CardCol.SEAT)] = 2
+                cards[idx_c, int(S.CardCol.COUNT)] = 1
+                cards[idx_c, int(S.CardCol.ENCHANT_ID)] = -1
+                cards[idx_c, int(S.CardCol.AFFLICTION_ID)] = -1
+                cards[idx_c, int(S.CardCol.LINK_ROW)] = -1
+                cards[idx_c, int(S.CardCol.VAR_OFF)] = -1
+            cards[0, int(S.CardCol.ZONE)] = int(S.Zone.DECK)
+            cards[0, int(S.CardCol.CARD_ID)] = self.vocab.categories["card"].index["STRIKE_SILENT"]
+            cards[1, int(S.CardCol.ZONE)] = int(S.Zone.OFFER)
+            cards[1, int(S.CardCol.CARD_ID)] = self.vocab.categories["card"].index["FOOTWORK"]
+
+            pots = np.zeros((1, int(S.N_COLS[int(S.Table.POTIONS)])), dtype=np.int32)
+            pots[0, int(S.PotionCol.SEAT)] = 2
+            pots[0, int(S.PotionCol.ZONE)] = int(S.ItemZone.OFFER)
+            pots[0, int(S.PotionCol.SLOT)] = -1
+            pots[0, int(S.PotionCol.POTION_ID)] = self.vocab.categories["potion"].index["FIRE_POTION"]
+            pots[0, int(S.PotionCol.VAR_OFF)] = -1
+
+            opts = np.zeros((2, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
+            for oi in range(2):
+                opts[oi, int(S.OptionCol.SEAT)] = 2
+                opts[oi, int(S.OptionCol.KIND)] = int(S.OptionKind.SHOP_ENTRY)
+                opts[oi, int(S.OptionCol.FLAGS)] = int(S.OptionFlag.AFFORDABLE)
+                opts[oi, int(S.OptionCol.VAR_OFF)] = -1
+                opts[oi, int(S.OptionCol.REF_OFF)] = -1
+            opts[0, int(S.OptionCol.PRICE)] = 75
+            opts[0, int(S.OptionCol.REF_TABLE)] = int(S.Table.CARDS)
+            opts[0, int(S.OptionCol.REF_ROW)] = 1
+            opts[1, int(S.OptionCol.PRICE)] = 50
+            opts[1, int(S.OptionCol.REF_TABLE)] = int(S.Table.POTIONS)
+            opts[1, int(S.OptionCol.REF_ROW)] = 0
+
+            acts = np.full((3, int(S.N_COLS[int(S.Table.ACTIONS)])), -1, dtype=np.int32)
+            for oi in range(2):
+                acts[oi, int(S.ActionCol.VERB)] = int(S.Verb.CHOOSE_OPTION)
+                acts[oi, int(S.ActionCol.SEAT)] = 2
+                acts[oi, int(S.ActionCol.SRC_TABLE)] = int(S.Table.OPTIONS)
+                acts[oi, int(S.ActionCol.SRC_ROW)] = oi
+                acts[oi, int(S.ActionCol.AUX)] = 0
+                acts[oi, int(S.ActionCol.FLAGS)] = 0
+            acts[2, int(S.ActionCol.VERB)] = int(S.Verb.PROCEED)
+            acts[2, int(S.ActionCol.SEAT)] = 2
+            acts[2, int(S.ActionCol.AUX)] = 0
+            acts[2, int(S.ActionCol.FLAGS)] = 0
+
+            tables[int(S.Table.SEATS)] = seats
+            tables[int(S.Table.CARDS)] = cards
+            tables[int(S.Table.POTIONS)] = pots
+            tables[int(S.Table.OPTIONS)] = opts
+            tables[int(S.Table.ACTIONS)] = acts
+            f_shop = _pack_frame(vocab=self.vocab, catalog_hash=self.catalog_hash, gvals=g, tables=tables)
+
+            r_inf = eng.infer(req_id=10, game="shop_mp", frame_bytes=bytes(f_shop.payload))
+            self.assertTrue(r_inf["ok"])
+            r_ex = eng.explain(req_id=11, game="shop_mp")
+            self.assertTrue(r_ex["ok"])
+            cf_kinds = {cf.get("kind") for cf in r_ex.get("counterfactuals", [])}
+            self.assertIn("shop_potion", cf_kinds)
+            self.assertIn("shop_card", cf_kinds)
+
+    def test_rest_4p_mend_filtered_and_card_select_link_closure(self) -> None:
+        # 1) REST with HEAL, SMITH, and 2 MEND actions -> MEND actions dropped to ally_only_orig
+        rest_cat = self.vocab.categories["rest_option"].index
+        g = np.zeros(int(S.GLOBAL_LEN), dtype=np.int32)
+        g[int(S.G.KIND)] = int(S.Kind.REST)
+        g[int(S.G.N_SEATS)] = 3
+        g[int(S.G.VIEW_MODE)] = 1
+        g[int(S.G.VIEW_SEAT)] = 1
+        g[int(S.G.ACTING_SEAT)] = 1
+        g[int(S.G.PLAYERS_ALIVE)] = 3
+        tables = [np.zeros((0, int(S.N_COLS[t])), dtype=np.int32) for t in range(int(S.N_TABLES))]
+        seats = np.zeros((3, int(S.N_COLS[int(S.Table.SEATS)])), dtype=np.int32)
+        for s in range(3):
+            seats[s, int(S.SeatCol.SEAT)] = s
+            seats[s, int(S.SeatCol.CHARACTER_ID)] = s
+            seats[s, int(S.SeatCol.CREATURE_ROW)] = -1
+            seats[s, int(S.SeatCol.ALIVE)] = 1
+            seats[s, int(S.SeatCol.HP)] = 40
+            seats[s, int(S.SeatCol.MAX_HP)] = 70
+        opts = np.zeros((3, int(S.N_COLS[int(S.Table.OPTIONS)])), dtype=np.int32)
+        for oi, key_nm in enumerate(("HEAL", "SMITH", "MEND")):
+            opts[oi, int(S.OptionCol.SEAT)] = 1
+            opts[oi, int(S.OptionCol.KIND)] = int(S.OptionKind.REST_OPTION)
+            opts[oi, int(S.OptionCol.KEY_ID)] = rest_cat[key_nm]
+            opts[oi, int(S.OptionCol.REF_TABLE)] = -1
+            opts[oi, int(S.OptionCol.REF_ROW)] = -1
+            opts[oi, int(S.OptionCol.VAR_OFF)] = -1
+            opts[oi, int(S.OptionCol.REF_OFF)] = -1
+        acts = np.full((4, int(S.N_COLS[int(S.Table.ACTIONS)])), -1, dtype=np.int32)
+        for ai, (orow, aux) in enumerate(((0, 0), (1, 0), (2, 0), (2, 2))):
+            acts[ai, int(S.ActionCol.VERB)] = int(S.Verb.CHOOSE_OPTION)
+            acts[ai, int(S.ActionCol.SEAT)] = 1
+            acts[ai, int(S.ActionCol.SRC_TABLE)] = int(S.Table.OPTIONS)
+            acts[ai, int(S.ActionCol.SRC_ROW)] = orow
+            acts[ai, int(S.ActionCol.AUX)] = aux
+            acts[ai, int(S.ActionCol.FLAGS)] = 0
+        tables[int(S.Table.SEATS)] = seats
+        tables[int(S.Table.OPTIONS)] = opts
+        tables[int(S.Table.ACTIONS)] = acts
+        f_rest = _pack_frame(vocab=self.vocab, catalog_hash=self.catalog_hash, gvals=g, tables=tables)
+        p_rest = project_multiseat_for_infer(f_rest, vocab=self.vocab)
+        self.assertEqual(frame_problems(p_rest.frame), [])
+        self.assertEqual(p_rest.proj_to_orig, (0, 1))
+        self.assertEqual(p_rest.ally_only_orig, (2, 3))
+
+        # 2) CARD_SELECT with LINK_ROW transitive closure
+        g2 = np.zeros(int(S.GLOBAL_LEN), dtype=np.int32)
+        g2[int(S.G.KIND)] = int(S.Kind.CARD_SELECT)
+        g2[int(S.G.N_SEATS)] = 3
+        g2[int(S.G.VIEW_MODE)] = 1
+        g2[int(S.G.VIEW_SEAT)] = 2
+        g2[int(S.G.ACTING_SEAT)] = 2
+        g2[int(S.G.PLAYERS_ALIVE)] = 3
+        t2 = [np.zeros((0, int(S.N_COLS[t])), dtype=np.int32) for t in range(int(S.N_TABLES))]
+        c2 = np.zeros((3, int(S.N_COLS[int(S.Table.CARDS)])), dtype=np.int32)
+        for i in range(3):
+            c2[i, int(S.CardCol.COUNT)] = 1
+            c2[i, int(S.CardCol.ENCHANT_ID)] = -1
+            c2[i, int(S.CardCol.AFFLICTION_ID)] = -1
+            c2[i, int(S.CardCol.LINK_ROW)] = -1
+            c2[i, int(S.CardCol.VAR_OFF)] = -1
+        # Row 0: decoy teammate card (dropped); Row 1: my choice card linked to Row 2 preview
+        c2[0, int(S.CardCol.SEAT)] = 0
+        c2[0, int(S.CardCol.ZONE)] = int(S.Zone.DECK)
+        c2[0, int(S.CardCol.CARD_ID)] = self.vocab.categories["card"].index["STRIKE_IRONCLAD"]
+        c2[1, int(S.CardCol.SEAT)] = 2
+        c2[1, int(S.CardCol.ZONE)] = int(S.Zone.CHOICE)
+        c2[1, int(S.CardCol.CARD_ID)] = self.vocab.categories["card"].index["NEUTRALIZE"]
+        c2[1, int(S.CardCol.LINK_ROW)] = 2
+        c2[2, int(S.CardCol.SEAT)] = -1
+        c2[2, int(S.CardCol.ZONE)] = int(S.Zone.PREVIEW)
+        c2[2, int(S.CardCol.CARD_ID)] = self.vocab.categories["card"].index["NEUTRALIZE"]
+        c2[2, int(S.CardCol.UPGRADE_LEVEL)] = 1
+        a2 = np.full((1, int(S.N_COLS[int(S.Table.ACTIONS)])), -1, dtype=np.int32)
+        a2[0, int(S.ActionCol.VERB)] = int(S.Verb.SELECT_CARD)
+        a2[0, int(S.ActionCol.SEAT)] = 2
+        a2[0, int(S.ActionCol.SRC_TABLE)] = int(S.Table.CARDS)
+        a2[0, int(S.ActionCol.SRC_ROW)] = 1
+        a2[0, int(S.ActionCol.AUX)] = 0
+        a2[0, int(S.ActionCol.FLAGS)] = 0
+        t2[int(S.Table.SEATS)] = seats
+        t2[int(S.Table.CARDS)] = c2
+        t2[int(S.Table.ACTIONS)] = a2
+        f_cs = _pack_frame(vocab=self.vocab, catalog_hash=self.catalog_hash, gvals=g2, tables=t2)
+        p_cs = project_multiseat_for_infer(f_cs, vocab=self.vocab)
+        self.assertEqual(frame_problems(p_cs.frame), [])
+        out_c2 = p_cs.frame.table(S.Table.CARDS)
+        self.assertEqual(len(out_c2), 2)
+        self.assertEqual(int(out_c2[0, int(S.CardCol.LINK_ROW)]), 1)
+        self.assertEqual(int(out_c2[1, int(S.CardCol.UPGRADE_LEVEL)]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ public struct HudRow
     public double Prob;
     public double DeltaLogit;
     public bool Banned;
+    public bool AllyOnly;
     public bool Best;
     public bool Pending;
 }
