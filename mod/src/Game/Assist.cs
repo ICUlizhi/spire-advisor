@@ -344,6 +344,7 @@ public static class Assist
                 NCanPlayCardsFtue f => f._confirmButton,
                 NAcceptTutorialsFtue f => f._verticalPopup?.YesButton,
                 NAscensionSingleplayerFtue f => f.Modulate.A >= 0.5f ? f.GetNodeOrNull<NButton>("%FtueConfirmButton") : null,
+                NAscensionMultiplayerFtue f => f.Modulate.A >= 0.5f ? f.GetNodeOrNull<NButton>("%FtueConfirmButton") : null,
                 _ => ftue.GetNodeOrNull<NButton>("%FtueConfirmButton") ?? FindAll<NFtueConfirmButton>(ftue).FirstOrDefault(Clickable),
             };
             if (!Clickable(btn))

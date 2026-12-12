@@ -966,8 +966,15 @@ public sealed class AdvisorLoop : IDisposable
             else
             {
                 UpdateHeaderModel();
-                string readyText = Labels.Chinese ? "本地 AI 已就绪 · 等待对局开始" : "AI server ready · waiting for a run";
-                _hud.SetStatus(!string.IsNullOrEmpty(_autoPlayWarning) ? _autoPlayWarning : readyText);
+                string readyText = !_autoPlay.Enabled && _autoPlay.MpHost
+                    ? (Labels.Chinese
+                        ? $"本地 AI 已就绪 · 联机建房模式已开（按 {_cfg.AutoplayKey} 启动）"
+                        : $"AI ready · MP Auto-Host armed (press {_cfg.AutoplayKey} to start)")
+                    : (Labels.Chinese ? "本地 AI 已就绪 · 等待对局开始" : "AI server ready · waiting for a run");
+                string statusText = !string.IsNullOrEmpty(_autoPlayWarning)
+                    ? _autoPlayWarning
+                    : (!string.IsNullOrEmpty(_autoPlay.LobbyStatusText) ? _autoPlay.LobbyStatusText : readyText);
+                _hud.SetStatus(statusText);
                 _hud.SetQuickActions(null);
             }
             _hud.SetContext("");
@@ -983,7 +990,12 @@ public sealed class AdvisorLoop : IDisposable
             AskDecision = null;
             _marks.Clear();
             _lastMarked = -1;
-            ConnectionStatus(Labels.Chinese ? "等待中 · " + BusyText(r.Note) : "waiting · " + r.Note);
+            string busyMsg = Labels.Chinese ? "等待中 · " + BusyText(r.Note) : "waiting · " + r.Note;
+            if (!string.IsNullOrEmpty(_autoPlay.RunStatusText))
+            {
+                busyMsg += " | " + _autoPlay.RunStatusText;
+            }
+            ConnectionStatus(busyMsg);
             UpdateMismatchWarning();
             return;
         }
@@ -1435,6 +1447,8 @@ public sealed class AdvisorLoop : IDisposable
                     : waitingInfer ? (Labels.Chinese ? "⏳ 正在推理 / 切换模型…" : "⏳ Thinking / switching model…")
                     : _autoPlayMismatchPaused ? (Labels.Chinese ? "⏸ 自动爬塔已暂停：角色与模型不匹配（切换匹配模型后自动恢复）" : "⏸ Auto-Play paused: character/model mismatch (resumes once matched)")
                     : !string.IsNullOrEmpty(_autoPlayWarning) ? _autoPlayWarning
+                    : !string.IsNullOrEmpty(_autoPlay.RunStatusText) ? _autoPlay.RunStatusText
+                    : !string.IsNullOrEmpty(_autoPlay.LobbyStatusText) ? _autoPlay.LobbyStatusText
                     : null;
             }
             _hud.SetStatus(status);
@@ -1574,7 +1588,9 @@ public sealed class AdvisorLoop : IDisposable
             ? ""
             : _autoPlayMismatchPaused
                 ? (Labels.Chinese ? " · 自动暂停(不匹配)" : " · AUTO PAUSED")
-                : (Labels.Chinese ? " · 自动运行" : " · AUTO");
+                : _autoPlay.MpHost
+                    ? (Labels.Chinese ? " · 联机陪练托管" : " · MP HOST BOT")
+                    : (Labels.Chinese ? " · 自动运行" : " · AUTO");
         if (!string.IsNullOrEmpty(modelLabel))
         {
             _hud.SetModel(modePrefix + modelLabel + (modelVer > 0 ? " · v" + modelVer : "") + autoBadge);
@@ -1583,7 +1599,9 @@ public sealed class AdvisorLoop : IDisposable
         {
             _hud.SetModel(_autoPlayMismatchPaused
                 ? (Labels.Chinese ? "自动暂停(不匹配)" : "AUTO PAUSED")
-                : (Labels.Chinese ? "自动运行" : "AUTO"));
+                : _autoPlay.MpHost
+                    ? (Labels.Chinese ? "联机陪练托管" : "MP HOST BOT")
+                    : (Labels.Chinese ? "自动运行" : "AUTO"));
         }
         else
         {

@@ -272,6 +272,22 @@ public sealed class SettingsPanel
             () => _cfg.ShowTopbarWinrate,
             v => { _cfg.ShowTopbarWinrate = v; NotifyChanged(immediateSave: true); });
 
+        HBoxContainer toggleRowMp = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        toggleRowMp.AddThemeConstantOverride("separation", (int)(8 * _scale));
+        body.AddChild(toggleRowMp);
+
+        AddTogglePill(toggleRowMp, zh ? "联机自动建房陪练 (24h)" : "MP Auto-Host Bot (24/7)",
+            () => _cfg.AutoplayMpHost,
+            v => { _cfg.AutoplayMpHost = v; NotifyChanged(immediateSave: true); });
+
+        Label mpHint = MakeLabel(toggleRowMp,
+            zh ? $"配 {cfg.AutoplayKey} 自动建房·准备·打完重开" : $"With {cfg.AutoplayKey}: auto-host, ready & loop",
+            11, Hud.Muted);
+        mpHint.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        mpHint.VerticalAlignment = VerticalAlignment.Center;
+        mpHint.ClipText = true;
+        mpHint.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
+
         HBoxContainer toggleRow3 = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         toggleRow3.AddThemeConstantOverride("separation", (int)(8 * _scale));
         body.AddChild(toggleRow3);
