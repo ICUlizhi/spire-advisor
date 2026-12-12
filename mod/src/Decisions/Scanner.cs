@@ -175,7 +175,10 @@ public sealed class Scanner
             r.Note = "room change";
             return r;
         }
-        if (isMp && rm.ActChangeSynchronizer?.IsWaitingForOtherPlayers() == true)
+        // ActChangeSynchronizer.IsWaitingForOtherPlayers() only checks whether any OTHER seat is not ready yet
+        // (without checking the local seat), so it returns true throughout an entire multiplayer run!
+        // Check _readyPlayers[mySeat] directly: only wait after the LOCAL player has already pressed Boss Proceed.
+        if (isMp && rm.ActChangeSynchronizer?._readyPlayers is { } actReady && mySeat < actReady.Count && actReady[mySeat])
         {
             r.Note = "waiting next act";
             return r;
@@ -325,10 +328,11 @@ public sealed class Scanner
                 r.Note = "busy";
                 return false;
             }
-            if (isMp && rm.MapSelectionSynchronizer != null)
+            if (isMp && rm.MapSelectionSynchronizer is { } mapSync
+                && mapSync._votes is { } mapVotes && mySeat < mapVotes.Count)
             {
-                MapVote? myVote = rm.MapSelectionSynchronizer.GetVote(me);
-                if (myVote.HasValue && myVote.Value.mapGenerationCount == rm.MapSelectionSynchronizer.MapGenerationCount)
+                MapVote? myVote = mapVotes[mySeat];
+                if (myVote.HasValue && myVote.Value.mapGenerationCount == mapSync.MapGenerationCount)
                 {
                     r.Note = "waiting map votes";
                     return false;
@@ -409,13 +413,14 @@ public sealed class Scanner
                 r.Note = "event loading";
                 return false;
             }
-            bool sharedEvent = isMp && evSync != null && evSync.IsShared;
+            bool sharedEvent = isMp && evSync?._canonicalEvent != null && evSync._canonicalEvent.IsShared;
             if ((!isMp || sharedEvent) && evSync?._pendingOptionTasks != null && evSync._pendingOptionTasks.Exists(t => !t.IsCompleted))
             {
                 r.Note = "event option running";
                 return false;
             }
-            if (sharedEvent && !model.IsFinished && evSync!.GetPlayerVote(me).HasValue)
+            if (sharedEvent && !model.IsFinished
+                && evSync!._playerVotes is { } evVotes && mySeat < evVotes.Count && evVotes[mySeat].HasValue)
             {
                 r.Note = "waiting event votes";
                 return false;
@@ -568,8 +573,9 @@ public sealed class Scanner
             }
             if (isMp && relicSync != null)
             {
-                TreasureRoomRelicSynchronizer.PlayerVote? myVote = relicSync.GetPlayerVote(me);
-                if (myVote?.voteReceived == true || relicSync._predictedVote?.voteReceived == true)
+                bool localVoted = relicSync._predictedVote?.voteReceived == true
+                    || (relicSync._votes is { } relicVotes && mySeat < relicVotes.Count && relicVotes[mySeat]?.voteReceived == true);
+                if (localVoted)
                 {
                     r.Note = "waiting treasure votes";
                     return false;
