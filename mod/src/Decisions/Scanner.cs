@@ -5,6 +5,7 @@ using Godot;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Models;
@@ -328,10 +329,17 @@ public sealed class Scanner
                 r.Note = "busy";
                 return false;
             }
-            if (isMp && rm.MapSelectionSynchronizer is { } mapSync
-                && mapSync._votes is { } mapVotes && mySeat < mapVotes.Count)
+            if (isMp && rm.MapSelectionSynchronizer is { } mapSync)
             {
-                MapVote? myVote = mapVotes[mySeat];
+                MapVote? myVote = null;
+                try
+                {
+                    if (mapSync._votes is { } mapVotes && mySeat < mapVotes.Count)
+                    {
+                        myVote = mapSync.GetVote(me);
+                    }
+                }
+                catch { }
                 if (myVote.HasValue && myVote.Value.mapGenerationCount == mapSync.MapGenerationCount)
                 {
                     r.Note = "waiting map votes";
@@ -407,7 +415,12 @@ public sealed class Scanner
         if (ev != null && run.CurrentRoom is EventRoom)
         {
             EventSynchronizer? evSync = rm.EventSynchronizer;
-            EventModel? model = evSync?.GetEventForPlayer(me);
+            EventModel? model = null;
+            try
+            {
+                model = evSync?.GetEventForPlayer(me);
+            }
+            catch { }
             if (model == null)
             {
                 r.Note = "event loading";
@@ -504,7 +517,15 @@ public sealed class Scanner
         NMerchantRoom? merchant = nrun.MerchantRoom;
         if (merchant != null && run.CurrentRoom is MerchantRoom)
         {
-            var inv = rm.MerchantSynchronizer?.GetInventoryFor(me);
+            MerchantInventory? inv = null;
+            try
+            {
+                if (rm.MerchantSynchronizer is { } merchSync && merchSync._inventories is { } invs && mySeat < invs.Count)
+                {
+                    inv = merchSync.GetInventoryFor(me);
+                }
+            }
+            catch { }
             if (inv == null)
             {
                 r.Note = "shop loading";
