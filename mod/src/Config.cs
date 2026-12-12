@@ -51,6 +51,7 @@ public sealed class Config
     // ---- Watchable Auto-Play (ALL OFF by default; press F10 in-game to toggle) ----
     [JsonPropertyName("autoplay_enabled")] public bool AutoplayEnabled { get; set; } = false;
     [JsonPropertyName("autoplay_auto_restart")] public bool AutoplayAutoRestart { get; set; } = false;
+    [JsonPropertyName("autoplay_mp_sparring")] public bool AutoplayMpSparring { get; set; } = false;
     [JsonPropertyName("autoplay_mp_host")] public bool AutoplayMpHost { get; set; } = false;
     [JsonPropertyName("autoplay_character")] public string AutoplayCharacter { get; set; } = "AUTO";
     [JsonPropertyName("autoplay_ascension")] public int AutoplayAscension { get; set; } = -1;
@@ -122,6 +123,7 @@ public sealed class Config
         LearningAutoExplain = d.LearningAutoExplain;
         KimiThinkingMode = d.KimiThinkingMode;
         AutoplayAutoRestart = d.AutoplayAutoRestart;
+        AutoplayMpSparring = d.AutoplayMpSparring;
         AutoplayMpHost = d.AutoplayMpHost;
         AutoplayCharacter = d.AutoplayCharacter;
         AutoplayAscension = d.AutoplayAscension;

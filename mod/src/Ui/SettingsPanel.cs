@@ -223,17 +223,13 @@ public sealed class SettingsPanel
         toggleRowMp.AddThemeConstantOverride("separation", (int)(8 * _scale));
         body.AddChild(toggleRowMp);
 
-        AddTogglePill(toggleRowMp, zh ? "联机自动建房陪练 (24h)" : "MP Auto-Host Bot (24/7)",
+        AddTogglePill(toggleRowMp, zh ? "联机陪练(自动接邀请)" : "MP Sparring (Auto-Invite)",
+            () => _cfg.AutoplayMpSparring,
+            v => { _cfg.AutoplayMpSparring = v; NotifyChanged(immediateSave: true); });
+
+        AddTogglePill(toggleRowMp, zh ? "联机自动建房(24h)" : "MP Auto-Host (24/7)",
             () => _cfg.AutoplayMpHost,
             v => { _cfg.AutoplayMpHost = v; NotifyChanged(immediateSave: true); });
-
-        Label mpHint = MakeLabel(toggleRowMp,
-            zh ? $"配 {cfg.AutoplayKey} 自动建房·准备·打完重开" : $"With {cfg.AutoplayKey}: auto-host, ready & loop",
-            11, Hud.Muted);
-        mpHint.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        mpHint.VerticalAlignment = VerticalAlignment.Center;
-        mpHint.ClipText = true;
-        mpHint.TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis;
 
         HBoxContainer toggleRow2 = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
         toggleRow2.AddThemeConstantOverride("separation", (int)(8 * _scale));

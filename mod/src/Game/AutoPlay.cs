@@ -5,6 +5,8 @@ using System.Threading.Tasks;
 using Godot;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Multiplayer;
+using MegaCrit.Sts2.Core.Multiplayer.Connection;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Game.Lobby;
 using MegaCrit.Sts2.Core.Nodes;
@@ -22,13 +24,59 @@ using MegaCrit.Sts2.Core.Nodes.Screens.GameOverScreen;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Nodes.Screens.Shops;
+using MegaCrit.Sts2.Core.Platform.Steam;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 using SpireAdvisor.Advisor;
 using SpireAdvisor.Decisions;
+using SpireAdvisor.Net;
 using SpireHost.Driver;
 
 namespace SpireAdvisor.Game;
+
+/// <summary>
+/// Tracks the multiplayer host's selected character and computes the bot's target character:
+/// - First observation (H0): bot matches H0 ("房主选什么你也选什么").
+/// - First switch (H0 -> H1): bot stays on H0 ("房主换一个后你先不换").
+/// - Any further switch (Hk -> Hk+1): bot moves to Hk ("再换一个的话你换到上一个").
+/// </summary>
+public sealed class MpHostCharacterFollower
+{
+    public string? LastHostCharacter { get; private set; }
+    public string? DesiredBotCharacter { get; private set; }
+    public double LastHostChangeMs { get; private set; } = -1;
+
+    public void Reset()
+    {
+        LastHostCharacter = null;
+        DesiredBotCharacter = null;
+        LastHostChangeMs = -1;
+    }
+
+    public bool ObserveHost(string? rawHostCharacter, double nowMs)
+    {
+        if (string.IsNullOrWhiteSpace(rawHostCharacter))
+        {
+            return false;
+        }
+        string hostChar = rawHostCharacter.Trim().ToUpperInvariant();
+        if (LastHostCharacter == null)
+        {
+            LastHostCharacter = hostChar;
+            DesiredBotCharacter = hostChar;
+            LastHostChangeMs = nowMs;
+            return true;
+        }
+        if (!string.Equals(hostChar, LastHostCharacter, StringComparison.OrdinalIgnoreCase))
+        {
+            DesiredBotCharacter = LastHostCharacter;
+            LastHostCharacter = hostChar;
+            LastHostChangeMs = nowMs;
+            return true;
+        }
+        return false;
+    }
+}
 
 /// <summary>
 /// Watchable, human-paced auto-play driver (toggled live via F10, disabled by default).
@@ -36,13 +84,16 @@ namespace SpireAdvisor.Game;
 /// with configurable pacing delays and optional auto-restart (disabled by default).
 /// Never modifies saves, profiles, or RNG seeds.
 /// </summary>
-public sealed class AutoPlay
+public sealed class AutoPlay : IDisposable
 {
     public bool Enabled { get; set; }
     public bool AutoRestart { get; set; }
+    public bool MpSparring { get; set; }
     public bool MpHost { get; set; }
     public string Character { get; set; } = "AUTO";
     public int Ascension { get; set; } = -1;
+
+    private bool MpBotMode => MpSparring || MpHost;
 
     /// <summary>Live status badge shown on HUD while in menu / multiplayer lobby.</summary>
     public string LobbyStatusText { get; private set; } = "";
@@ -91,7 +142,13 @@ public sealed class AutoPlay
     private string _lastRunCharacter = "";
     private int _lastRunAscension = -1;
 
-    // 24/7 Multiplayer Auto-Host & Co-op Lobby state
+    // 24/7 Multiplayer Sparring (Auto-Invite + Host-Follow) & Auto-Host Lobby state
+    private readonly SteamInviteWatcher _inviteWatcher = new SteamInviteWatcher();
+    private readonly MpHostCharacterFollower _hostFollower = new MpHostCharacterFollower();
+    private StartRunLobby? _trackedHostLobby;
+    private ulong _lastHandledInviteLobbyId;
+    private double _lastHandledInviteMs = -60_000;
+    private double _joinScreenIdleSinceMs = -1;
     private double _mpAloneSinceMs = -1;
     private bool _mpAbandoningEmptyRun;
     private double _mpLobbySeenMs = -1;
@@ -119,24 +176,34 @@ public sealed class AutoPlay
         ApplyConfig(cfg);
     }
 
+    public void Dispose()
+    {
+        _inviteWatcher.Dispose();
+    }
+
     /// <summary>Applies live configuration changes (e.g. from the in-game settings panel) immediately.</summary>
     public void ApplyConfig(Config cfg)
     {
         bool prevAutoRestart = AutoRestart;
+        bool prevMpSparring = MpSparring;
         bool prevMpHost = MpHost;
         AutoRestart = cfg.AutoplayAutoRestart;
+        MpSparring = cfg.AutoplayMpSparring;
         MpHost = cfg.AutoplayMpHost;
-        if ((!prevAutoRestart && AutoRestart) || (!prevMpHost && MpHost))
+        if ((!prevAutoRestart && AutoRestart) || (!prevMpHost && MpHost) || (!prevMpSparring && MpSparring))
         {
             _handledGameOverRun = null;
             _menuFailCount = 0;
             _menuBackoffUntilMs = 0;
             _configuredLobby = null;
         }
-        if (prevMpHost && !MpHost)
+        if ((prevMpHost || prevMpSparring) && !MpBotMode)
         {
             _mpAloneSinceMs = -1;
             _mpAbandoningEmptyRun = false;
+            _trackedHostLobby = null;
+            _hostFollower.Reset();
+            _inviteWatcher.Clear();
             LobbyStatusText = "";
             RunStatusText = "";
         }
@@ -177,6 +244,9 @@ public sealed class AutoPlay
         _mpLobbyDisconnectedSinceMs = -1;
         _mpLobbyReadyAtMs = 0;
         _configuredLobby = null;
+        _trackedHostLobby = null;
+        _hostFollower.Reset();
+        _joinScreenIdleSinceMs = -1;
         _errorModalSeenMs = -1;
         _mpActionCooldownUntilMs = 0;
         LobbyStatusText = "";
@@ -209,9 +279,13 @@ public sealed class AutoPlay
             _lastRunAscension = Math.Clamp(observedRun.AscensionLevel, 0, 10);
         }
 
+        // Lazily register Steamworks Callback<LobbyInvite_t> as soon as Steam is initialized.
+        _inviteWatcher.EnsureRegistered();
+
         if (!Enabled)
         {
             ResetPending();
+            _inviteWatcher.Clear();
             _hasMousePos = false;
             _lastClearedHoverControl = null;
             return;
@@ -244,8 +318,8 @@ public sealed class AutoPlay
             }
         }
 
-        // In MP Auto-Host mode, dismiss first-time multiplayer warning popups (click Ignore/NoButton to proceed).
-        if (MpHost && NModalContainer.Instance?.OpenModal is NMultiplayerWarningPopup && nowMs - _lastMpModalDismissMs >= 600)
+        // In MP Bot mode (Sparring or Auto-Host), dismiss first-time multiplayer warning popups (click Ignore/NoButton to proceed).
+        if (MpBotMode && NModalContainer.Instance?.OpenModal is NMultiplayerWarningPopup && nowMs - _lastMpModalDismissMs >= 600)
         {
             if (TryDismissMpWarningPopup())
             {
@@ -257,16 +331,27 @@ public sealed class AutoPlay
 
         RunState? run = RunManager.Instance.DebugOnlyGetState();
 
-        // In 24/7 MP Auto-Host mode, recover from transient Steam/network error modals once disconnected or on menu.
-        if (MpHost && NModalContainer.Instance?.OpenModal is NErrorPopup errPopup
+        // Guard against transient HP==0 frames during Fairy in a Bottle / Lizard Tail revivals:
+        // RunState.IsGameOver only checks Players.All(p => p.Creature.IsDead), whereas RunManager.HasRunEnded
+        // is set only after the run genuinely ends.
+        bool isRealGameOver = run != null && (RunManager.Instance.HasRunEnded || (run.IsGameOver && NOverlayStack.Instance?.Peek() is NGameOverScreen));
+
+        // Instant Steam invite auto-accept when Sparring or Auto-Host bot mode is active!
+        if (MpBotMode && TryHandlePendingSteamInvite(run, isRealGameOver, nowMs))
+        {
+            return;
+        }
+
+        // In 24/7 MP Bot mode, recover from transient Steam/network error modals once disconnected or on menu.
+        if (MpBotMode && NModalContainer.Instance?.OpenModal is NErrorPopup errPopup
             && (run == null || !RunManager.Instance.IsInProgress || !(RunManager.Instance.NetService?.IsConnected ?? true)))
         {
             if (_errorModalSeenMs < 0)
             {
                 _errorModalSeenMs = nowMs;
-                Log.Warn("autoplay(mp-host): detected NErrorPopup; will auto-dismiss and recover");
+                Log.Warn("autoplay(mp): detected NErrorPopup; will auto-dismiss and recover");
             }
-            LobbyStatusText = Labels.Chinese ? "联机陪练：检测到网络/大厅提示，自动恢复中…" : "MP Host: dismissing network error popup…";
+            LobbyStatusText = Labels.Chinese ? "联机陪练：检测到网络/大厅提示，自动恢复中…" : "MP Bot: dismissing network error popup…";
             if (nowMs - _errorModalSeenMs >= 2000 && nowMs - _lastMpModalDismissMs >= 1000)
             {
                 if (TryDismissErrorPopup(errPopup))
@@ -281,10 +366,6 @@ public sealed class AutoPlay
         }
         _errorModalSeenMs = -1;
 
-        // Guard against transient HP==0 frames during Fairy in a Bottle / Lizard Tail revivals:
-        // RunState.IsGameOver only checks Players.All(p => p.Creature.IsDead), whereas RunManager.HasRunEnded
-        // is set only after the run genuinely ends.
-        bool isRealGameOver = run != null && (RunManager.Instance.HasRunEnded || (run.IsGameOver && NOverlayStack.Instance?.Peek() is NGameOverScreen));
         if (run != null && !isRealGameOver)
         {
             _handledGameOverRun = null;
@@ -292,7 +373,10 @@ public sealed class AutoPlay
             _menuBackoffUntilMs = 0;
             LobbyStatusText = "";
             _configuredLobby = null;
+            _trackedHostLobby = null;
+            _hostFollower.Reset();
             _mpLobbySeenMs = -1;
+            _joinScreenIdleSinceMs = -1;
         }
 
         if (run != null && isRealGameOver)
@@ -304,7 +388,7 @@ public sealed class AutoPlay
             _mpAbandoningEmptyRun = false;
             RunStatusText = "";
             bool wasMp = run.Players.Count > 1 || (RunManager.Instance.NetService?.Type.IsMultiplayer() ?? false);
-            bool shouldHandleGameOver = MpHost || AutoRestart;
+            bool shouldHandleGameOver = MpBotMode || AutoRestart;
             if (!shouldHandleGameOver || ReferenceEquals(_handledGameOverRun, run))
             {
                 return;
@@ -314,11 +398,15 @@ public sealed class AutoPlay
                 _gameOverSeenMs = nowMs;
                 Log.Info(MpHost
                     ? "autoplay(mp-host): game over detected, will return to menu and host a fresh room"
-                    : "autoplay: game over detected, will restart after summary");
+                    : MpSparring
+                        ? "autoplay(mp-sparring): game over detected, will return to menu and wait for next Steam invite"
+                        : "autoplay: game over detected, will restart after summary");
             }
             LobbyStatusText = MpHost
                 ? (Labels.Chinese ? "联机陪练：对局结算中，即将重开新房间…" : "MP Host: wrapping up run, re-hosting soon…")
-                : "";
+                : MpSparring
+                    ? (Labels.Chinese ? "联机陪练：对局结算中，即将返回主菜单待命…" : "MP Sparring: wrapping up run, returning to menu…")
+                    : "";
             int initialWait = Math.Clamp(Math.Min(GameOverMs, 2200), 600, 3000);
             if (nowMs - _gameOverSeenMs >= initialWait)
             {
@@ -352,6 +440,7 @@ public sealed class AutoPlay
                 {
                     _menuSeenMs = -1;
                     _menuFailCount = 0;
+                    _joinScreenIdleSinceMs = -1;
                     TickMultiplayerCharSelectLobby(charScreen, mpLobby, nowMs);
                     return;
                 }
@@ -363,12 +452,34 @@ public sealed class AutoPlay
                 {
                     _menuSeenMs = -1;
                     _menuFailCount = 0;
+                    _joinScreenIdleSinceMs = -1;
                     TickMultiplayerLoadLobby(loadScreen, loadLobby, nowMs);
                     return;
                 }
 
                 _mpLobbySeenMs = -1;
+                _mpLobbyDisconnectedSinceMs = -1;
                 _configuredLobby = null;
+                _trackedHostLobby = null;
+                _hostFollower.Reset();
+
+                // If a previous invite join failed and left NJoinFriendScreen open & idle, back out cleanly.
+                if (MpBotMode && topSub is NJoinFriendScreen joinScreen && GodotObject.IsInstanceValid(joinScreen)
+                    && !joinScreen._isJoining && NModalContainer.Instance?.OpenModal == null)
+                {
+                    if (_joinScreenIdleSinceMs < 0)
+                    {
+                        _joinScreenIdleSinceMs = nowMs;
+                    }
+                    LobbyStatusText = Labels.Chinese ? "联机陪练：离开空闲加入界面…" : "MP Bot: leaving idle join screen…";
+                    if (nowMs - _joinScreenIdleSinceMs >= 4000 && IsButtonClickable(joinScreen._backButton))
+                    {
+                        _joinScreenIdleSinceMs = nowMs;
+                        joinScreen._backButton!.ForceClick();
+                    }
+                    return;
+                }
+                _joinScreenIdleSinceMs = -1;
 
                 bool noModal = NModalContainer.Instance?.OpenModal == null;
                 bool mainMenuClean = !(mm.SubmenuStack?.SubmenusOpen ?? false) && noModal;
@@ -407,10 +518,24 @@ public sealed class AutoPlay
                     return;
                 }
 
+                // 4) Multiplayer Sparring (Auto-Invite) standby on Main Menu (when MpHost is OFF).
+                if (MpSparring && !MpHost)
+                {
+                    LobbyStatusText = _inviteWatcher.IsRegistered
+                        ? (Labels.Chinese
+                            ? "联机陪练待命中 · 收到 Steam 邀请将立即加入"
+                            : "MP Sparring armed · auto-joining Steam invites")
+                        : (Labels.Chinese
+                            ? "联机陪练待命中 · 等待 Steam 邀请通道就绪…"
+                            : "MP Sparring armed · waiting for Steam invite listener…");
+                    _menuSeenMs = -1;
+                    return;
+                }
+
                 LobbyStatusText = "";
 
-                // 4) Solo Auto-Restart mode (unchanged when MpHost is OFF).
-                if (AutoRestart && !MpHost && mainMenuClean && nowMs >= _menuBackoffUntilMs)
+                // 5) Solo Auto-Restart mode (unchanged when MpBotMode is OFF).
+                if (AutoRestart && !MpBotMode && mainMenuClean && nowMs >= _menuBackoffUntilMs)
                 {
                     if (_menuSeenMs < 0)
                     {
@@ -432,7 +557,11 @@ public sealed class AutoPlay
             {
                 _menuSeenMs = -1;
                 _mpLobbySeenMs = -1;
+                _mpLobbyDisconnectedSinceMs = -1;
+                _joinScreenIdleSinceMs = -1;
                 _configuredLobby = null;
+                _trackedHostLobby = null;
+                _hostFollower.Reset();
                 LobbyStatusText = "";
             }
             return;
@@ -517,9 +646,9 @@ public sealed class AutoPlay
                 _lastAttemptCountedFailure = true;
                 if (_consecutiveFailures >= 5)
                 {
-                    if (MpHost)
+                    if (MpBotMode)
                     {
-                        Log.Warn("autoplay(mp-host): 5 consecutive action failures; cooling down 10s instead of permanent pause");
+                        Log.Warn("autoplay(mp): 5 consecutive action failures; cooling down 10s instead of permanent pause");
                         _consecutiveFailures = 0;
                         _pendingSig = 0;
                         _mpActionCooldownUntilMs = nowMs + 10_000;
@@ -690,9 +819,9 @@ public sealed class AutoPlay
             _consecutiveFailures++;
             if (_consecutiveFailures >= 5)
             {
-                if (MpHost)
+                if (MpBotMode)
                 {
-                    Log.Warn($"autoplay(mp-host): action did not advance after 5 retries ({_plannedLabel}); cooling down 10s");
+                    Log.Warn($"autoplay(mp): action did not advance after 5 retries ({_plannedLabel}); cooling down 10s");
                     _consecutiveFailures = 0;
                     _pendingSig = 0;
                     _mpActionCooldownUntilMs = nowMs + 10_000;
@@ -881,12 +1010,12 @@ public sealed class AutoPlay
     private void RecordMenuFailure()
     {
         _menuFailCount++;
-        if (MpHost)
+        if (MpBotMode)
         {
-            // Never permanently kill 24/7 MP Auto-Host on transient Steam/network failures: cap backoff at 30s.
+            // Never permanently kill 24/7 MP Bot on transient Steam/network failures: cap backoff at 30s.
             double delayMs = Math.Min(30_000.0, 5000.0 * (1 << Math.Min(_menuFailCount - 1, 3)));
             _menuBackoffUntilMs = _lastTickMs + delayMs;
-            Log.Warn($"autoplay(mp-host): lobby creation attempt #{_menuFailCount} failed; retrying in {(int)(delayMs / 1000.0)}s");
+            Log.Warn($"autoplay(mp): menu/lobby attempt #{_menuFailCount} failed; retrying in {(int)(delayMs / 1000.0)}s");
             return;
         }
         if (_menuFailCount >= 3)
@@ -908,7 +1037,7 @@ public sealed class AutoPlay
             _openedShopInventory = null;
             NGameOverScreen? go = null;
             await WaitUntil(() => (go = NOverlayStack.Instance?.Peek() as NGameOverScreen) != null || !RunManager.Instance.IsInProgress, 20);
-            if (!Enabled || (!AutoRestart && !MpHost))
+            if (!Enabled || (!AutoRestart && !MpBotMode))
             {
                 return;
             }
@@ -917,7 +1046,7 @@ public sealed class AutoPlay
                 NGameOverContinueButton? cont = go._continueButton ?? Assist.FindAll<NGameOverContinueButton>(go).FirstOrDefault();
                 if (cont != null && await WaitUntil(() => !GodotObject.IsInstanceValid(go) || (GodotObject.IsInstanceValid(cont) && cont.IsEnabled && cont.IsVisibleInTree()), 20))
                 {
-                    if (!Enabled || (!AutoRestart && !MpHost)) return;
+                    if (!Enabled || (!AutoRestart && !MpBotMode)) return;
                     if (GodotObject.IsInstanceValid(go) && GodotObject.IsInstanceValid(cont) && cont.IsEnabled && cont.IsVisibleInTree())
                     {
                         cont.ForceClick();
@@ -936,7 +1065,7 @@ public sealed class AutoPlay
                     bool mmReady = mmBtn != null && GodotObject.IsInstanceValid(mmBtn) && mmBtn.Visible && mmBtn.IsEnabled;
                     return lbReady || mmReady;
                 }, 35);
-                if (!Enabled || (!AutoRestart && !MpHost))
+                if (!Enabled || (!AutoRestart && !MpBotMode))
                 {
                     return;
                 }
@@ -949,13 +1078,13 @@ public sealed class AutoPlay
                         mmBtn = go._mainMenuButton ?? Assist.FindAll<NReturnToMainMenuButton>(go).FirstOrDefault();
                         return mmBtn != null && GodotObject.IsInstanceValid(mmBtn) && mmBtn.Visible && mmBtn.IsEnabled;
                     }, 20);
-                    if (!Enabled || (!AutoRestart && !MpHost))
+                    if (!Enabled || (!AutoRestart && !MpBotMode))
                     {
                         return;
                     }
                 }
                 await WaitMsResponsive(GameOverMs);
-                if (!Enabled || (!AutoRestart && !MpHost))
+                if (!Enabled || (!AutoRestart && !MpBotMode))
                 {
                     return;
                 }
@@ -967,11 +1096,11 @@ public sealed class AutoPlay
 
             await WaitUntil(() => !RunManager.Instance.IsInProgress, 30);
             await Assist.Frames(25);
-            if (!Enabled || (!AutoRestart && !MpHost))
+            if (!Enabled || (!AutoRestart && !MpBotMode))
             {
                 return;
             }
-            if (MpHost && NModalContainer.Instance?.OpenModal is NErrorPopup postErr)
+            if (MpBotMode && NModalContainer.Instance?.OpenModal is NErrorPopup postErr)
             {
                 TryDismissErrorPopup(postErr);
                 await Assist.Frames(10);
@@ -987,11 +1116,11 @@ public sealed class AutoPlay
                 return;
             }
             await Assist.Frames(20);
-            if (!Enabled || (!AutoRestart && !MpHost))
+            if (!Enabled || (!AutoRestart && !MpBotMode))
             {
                 return;
             }
-            if (MpHost && NModalContainer.Instance?.OpenModal is NErrorPopup menuErr)
+            if (MpBotMode && NModalContainer.Instance?.OpenModal is NErrorPopup menuErr)
             {
                 TryDismissErrorPopup(menuErr);
                 await Assist.Frames(10);
@@ -1011,6 +1140,10 @@ public sealed class AutoPlay
                     RecordMenuFailure();
                 }
             }
+            else if (MpSparring)
+            {
+                Log.Info("autoplay(mp-sparring): returned to main menu; waiting for next Steam invite");
+            }
             else if (AutoRestart && !wasMp)
             {
                 if (!await LaunchSoloRunOnMenuAsync() && Enabled && AutoRestart)
@@ -1022,7 +1155,7 @@ public sealed class AutoPlay
         catch (Exception e)
         {
             Log.Error("autoplay post-run restart failed: " + e);
-            if (Enabled && (AutoRestart || MpHost))
+            if (Enabled && (AutoRestart || MpBotMode))
             {
                 RecordMenuFailure();
             }
@@ -1037,10 +1170,10 @@ public sealed class AutoPlay
     {
         try
         {
-            if (Enabled && AutoRestart && !MpHost)
+            if (Enabled && AutoRestart && !MpBotMode)
             {
                 bool started = await LaunchSoloRunOnMenuAsync();
-                if (!started && Enabled && AutoRestart && !MpHost)
+                if (!started && Enabled && AutoRestart && !MpBotMode)
                 {
                     RecordMenuFailure();
                 }
@@ -1049,7 +1182,7 @@ public sealed class AutoPlay
         catch (Exception e)
         {
             Log.Error("autoplay menu start failed: " + e);
-            if (Enabled && AutoRestart && !MpHost)
+            if (Enabled && AutoRestart && !MpBotMode)
             {
                 RecordMenuFailure();
             }
@@ -1087,6 +1220,148 @@ public sealed class AutoPlay
         }
     }
 
+    private bool TryHandlePendingSteamInvite(RunState? run, bool isRealGameOver, double nowMs)
+    {
+        if (!_inviteWatcher.TryPeek(out SteamInvite invite))
+        {
+            return false;
+        }
+        // Expire stale invites older than 20s.
+        if (System.Environment.TickCount64 - invite.ReceivedMs > 20_000)
+        {
+            _inviteWatcher.TryTake(out _);
+            return false;
+        }
+        // Deduplicate rapid duplicate notifications for the exact same Steam lobby.
+        if (invite.LobbyId == _lastHandledInviteLobbyId && nowMs - _lastHandledInviteMs < 10_000)
+        {
+            _inviteWatcher.TryTake(out _);
+            return false;
+        }
+        // Check if already connected to that exact lobby.
+        NSubmenu? curTop = NGame.Instance?.MainMenu is NMainMenu mm && GodotObject.IsInstanceValid(mm)
+            ? mm.SubmenuStack?.Peek()
+            : null;
+        string? curLobbyRaw = curTop switch
+        {
+            NCharacterSelectScreen cs when GodotObject.IsInstanceValid(cs) => cs.Lobby?.NetService?.GetRawLobbyIdentifier(),
+            NMultiplayerLoadGameScreen ls when GodotObject.IsInstanceValid(ls) => ls._runLobby?.NetService?.GetRawLobbyIdentifier(),
+            _ => null,
+        };
+        if (!string.IsNullOrEmpty(curLobbyRaw) && string.Equals(curLobbyRaw, invite.LobbyId.ToString(), StringComparison.Ordinal))
+        {
+            _inviteWatcher.TryTake(out _);
+            return false;
+        }
+        // Never ditch live human teammates in an active multiplayer run.
+        if (run != null && !isRealGameOver && run.Players.Count > 1)
+        {
+            int livePeers = RunManager.Instance.RunLobby?.Players?.Count ?? run.Players.Count;
+            if (livePeers > 1)
+            {
+                _inviteWatcher.TryTake(out _);
+                Log.Info($"autoplay(mp-invite): ignored invite to lobby {invite.LobbyId} while playing with {livePeers - 1} active teammate(s)");
+                return false;
+            }
+        }
+        // Also never ditch a lobby that is already launching a run.
+        if (curTop is NCharacterSelectScreen launchingCs && GodotObject.IsInstanceValid(launchingCs)
+            && launchingCs.Lobby != null && launchingCs.Lobby.IsAboutToBeginGame())
+        {
+            _inviteWatcher.TryTake(out _);
+            return false;
+        }
+        if (curTop is NMultiplayerLoadGameScreen launchingLs && GodotObject.IsInstanceValid(launchingLs)
+            && launchingLs._runLobby != null && launchingLs._runLobby.IsAboutToBeginGame())
+        {
+            _inviteWatcher.TryTake(out _);
+            return false;
+        }
+
+        if (!_inviteWatcher.TryTake(out invite))
+        {
+            return false;
+        }
+        _lastHandledInviteLobbyId = invite.LobbyId;
+        _lastHandledInviteMs = nowMs;
+        _restarting = true;
+        _menuSeenMs = -1;
+        _pendingSig = 0;
+        LobbyStatusText = Labels.Chinese
+            ? "联机陪练：收到 Steam 邀请，正在立即加入房间…"
+            : "MP Sparring: Steam invite received, joining room…";
+        Log.Info($"autoplay(mp-invite): auto-accepting Steam invite to lobby={invite.LobbyId} from={invite.InviterId}");
+        _ = AcceptSteamInviteAsync(invite);
+        return true;
+    }
+
+    private async Task AcceptSteamInviteAsync(SteamInvite invite)
+    {
+        try
+        {
+            if (!Enabled || !MpBotMode)
+            {
+                return;
+            }
+            SteamClientConnectionInitializer conn = SteamClientConnectionInitializer.FromLobby(invite.LobbyId);
+            ulong? inviter = invite.InviterId != 0 ? invite.InviterId : (ulong?)null;
+            Task joinTask = SteamJoinCallbackHandler.JoinToHost(invite.LobbyId, inviter, conn);
+
+            // While JoinToHost runs, auto-confirm any QUIT_AND_JOIN_CONFIRMATION popup (if leaving solo/deserted run)
+            // and dismiss first-time multiplayer warning or FTUE popups cleanly.
+            double lastClickMs = -10000;
+            await WaitUntil(() =>
+            {
+                if (joinTask.IsCompleted || !Enabled || !MpBotMode)
+                {
+                    return true;
+                }
+                double now = Time.GetTicksMsec();
+                if (now - lastClickMs >= 500)
+                {
+                    object? modal = NModalContainer.Instance?.OpenModal;
+                    if (modal is NGenericPopup quitPopup && GodotObject.IsInstanceValid(quitPopup))
+                    {
+                        NButton? yesBtn = quitPopup._verticalPopup?.YesButton;
+                        if (IsButtonClickable(yesBtn))
+                        {
+                            Log.Info("autoplay(mp-invite): confirming quit-and-join popup");
+                            yesBtn!.ForceClick();
+                            lastClickMs = now;
+                        }
+                    }
+                    else if (modal is NMultiplayerWarningPopup && TryDismissMpWarningPopup())
+                    {
+                        lastClickMs = now;
+                    }
+                    else if (modal is NFtue && Assist.TryDismissFtueModal())
+                    {
+                        lastClickMs = now;
+                    }
+                }
+                return false;
+            }, 35);
+
+            if (joinTask.IsCompleted)
+            {
+                await joinTask;
+            }
+            _configuredLobby = null;
+            _trackedHostLobby = null;
+            _hostFollower.Reset();
+            _mpLobbySeenMs = -1;
+            Log.Info($"autoplay(mp-invite): finished join flow for lobby={invite.LobbyId}");
+        }
+        catch (Exception e)
+        {
+            Log.Warn("autoplay(mp-invite) join failed: " + e.Message);
+        }
+        finally
+        {
+            _restarting = false;
+        }
+    }
+
     private static bool TryGetLocalLobbyPlayer(StartRunLobby lobby, out StartRunLobbyPlayer local)
     {
         if (lobby.Players != null && lobby.NetService != null)
@@ -1103,6 +1378,82 @@ public sealed class AutoPlay
         }
         local = default;
         return false;
+    }
+
+    private static bool TryGetHostLobbyPlayer(StartRunLobby lobby, ulong myId, out StartRunLobbyPlayer host)
+    {
+        if (lobby.Players != null)
+        {
+            ulong hostId = lobby.NetService is NetClientGameService nc && nc.HostNetId != 0
+                ? nc.HostNetId
+                : 0UL;
+            if (hostId != 0 && hostId != myId)
+            {
+                for (int i = 0; i < lobby.Players.Count; i++)
+                {
+                    if (lobby.Players[i].id == hostId)
+                    {
+                        host = lobby.Players[i];
+                        return true;
+                    }
+                }
+            }
+            for (int i = 0; i < lobby.Players.Count; i++)
+            {
+                if (lobby.Players[i].slotId == 0 && lobby.Players[i].id != myId)
+                {
+                    host = lobby.Players[i];
+                    return true;
+                }
+            }
+            for (int i = 0; i < lobby.Players.Count; i++)
+            {
+                if (lobby.Players[i].id != myId)
+                {
+                    host = lobby.Players[i];
+                    return true;
+                }
+            }
+        }
+        host = default;
+        return false;
+    }
+
+    private static string? GetCurrentSelectedCharacterId(NCharacterSelectScreen screen, StartRunLobbyPlayer local)
+    {
+        if (screen._selectedButton != null && GodotObject.IsInstanceValid(screen._selectedButton))
+        {
+            if (screen._selectedButton.Character?.Id != null && !string.IsNullOrWhiteSpace(screen._selectedButton.Character.Id.Entry))
+            {
+                return screen._selectedButton.Character.Id.Entry.Trim().ToUpperInvariant();
+            }
+            if (screen._selectedButton.IsRandom)
+            {
+                return "RANDOM_CHARACTER";
+            }
+        }
+        string? entry = local.character?.Id.Entry;
+        return string.IsNullOrWhiteSpace(entry) ? null : entry.Trim().ToUpperInvariant();
+    }
+
+    private static bool TryFindUnlockedCharButton(NCharacterSelectScreen screen, string? targetChar, out NCharacterSelectButton? btn)
+    {
+        btn = null;
+        if (string.IsNullOrWhiteSpace(targetChar))
+        {
+            return false;
+        }
+        Node? container = screen._charButtonContainer ?? screen.GetNodeOrNull("CharSelectButtons/ButtonContainer");
+        if (container == null || !GodotObject.IsInstanceValid(container))
+        {
+            return false;
+        }
+        bool wantRandom = string.Equals(targetChar, "RANDOM_CHARACTER", StringComparison.OrdinalIgnoreCase);
+        btn = Assist.FindAll<NCharacterSelectButton>(container)
+            .FirstOrDefault(b => GodotObject.IsInstanceValid(b) && b.Visible && !b.IsLocked
+                && ((b.Character != null && string.Equals(b.Character.Id.Entry, targetChar, StringComparison.OrdinalIgnoreCase))
+                    || (wantRandom && b.IsRandom)));
+        return btn != null;
     }
 
     private static bool IsButtonClickable(NButton? btn) =>
@@ -1124,7 +1475,7 @@ public sealed class AutoPlay
             {
                 return false;
             }
-            Log.Info("autoplay(mp-host): dismissing NMultiplayerWarningPopup via Ignore (NoButton)");
+            Log.Info("autoplay(mp): dismissing NMultiplayerWarningPopup via Ignore (NoButton)");
             proceedBtn!.ForceClick();
             Assist.DismissStuckHoverTips(releaseFocus: true);
             return true;
@@ -1153,7 +1504,7 @@ public sealed class AutoPlay
             {
                 return false;
             }
-            Log.Info($"autoplay(mp-host): dismissing NErrorPopup ({err._title})");
+            Log.Info($"autoplay(mp): dismissing NErrorPopup ({err._title})");
             closeBtn!.ForceClick();
             Assist.DismissStuckHoverTips(releaseFocus: true);
             return true;
@@ -1170,8 +1521,8 @@ public sealed class AutoPlay
         bool zh = Labels.Chinese;
         if (lobby.NetService == null || !lobby.NetService.IsConnected)
         {
-            LobbyStatusText = zh ? "联机陪练：等待联机大厅就绪…" : "MP Host: connecting lobby…";
-            if (MpHost && NModalContainer.Instance?.OpenModal == null)
+            LobbyStatusText = zh ? "联机陪练：等待联机大厅就绪…" : "MP Bot: connecting lobby…";
+            if (MpBotMode && NModalContainer.Instance?.OpenModal == null)
             {
                 if (_mpLobbyDisconnectedSinceMs < 0)
                 {
@@ -1182,7 +1533,7 @@ public sealed class AutoPlay
                     _mpLobbyDisconnectedSinceMs = nowMs - 10_000;
                     if (IsButtonClickable(screen._backButton))
                     {
-                        Log.Warn("autoplay(mp-host): multiplayer lobby disconnected for 15s; leaving zombie lobby to re-host");
+                        Log.Warn("autoplay(mp): multiplayer lobby disconnected for 15s; leaving zombie lobby");
                         screen._backButton!.ForceClick();
                     }
                 }
@@ -1192,7 +1543,7 @@ public sealed class AutoPlay
         _mpLobbyDisconnectedSinceMs = -1;
         if (!TryGetLocalLobbyPlayer(lobby, out StartRunLobbyPlayer local))
         {
-            LobbyStatusText = zh ? "联机陪练：同步大厅席位中…" : "MP Host: syncing lobby slot…";
+            LobbyStatusText = zh ? "联机陪练：同步大厅席位中…" : "MP Bot: syncing lobby slot…";
             return;
         }
 
@@ -1215,6 +1566,127 @@ public sealed class AutoPlay
                 : $"MP Lobby: all ready ({count}/{maxPlayers}), embarking…";
             return;
         }
+
+        // Client Sparring / Host-Follow Character Selection (Lag-by-1 State Machine):
+        // - First host pick H0 -> bot picks H0 ("房主选什么你也选什么")
+        // - Host switches H0 -> H1 -> bot stays on H0 ("房主换一个后你先不换")
+        // - Host switches H1 -> H2 -> bot moves to H1 ("再换一个的话你换到上一个")
+        if (!isHost && MpBotMode)
+        {
+            if (!ReferenceEquals(_trackedHostLobby, lobby))
+            {
+                _trackedHostLobby = lobby;
+                _hostFollower.Reset();
+            }
+
+            bool hasHost = TryGetHostLobbyPlayer(lobby, lobby.NetService.NetId, out StartRunLobbyPlayer hostPlayer);
+            if (hasHost && hostPlayer.character?.Id != null)
+            {
+                string? prevDesired = _hostFollower.DesiredBotCharacter;
+                if (_hostFollower.ObserveHost(hostPlayer.character.Id.Entry, nowMs))
+                {
+                    Log.Info($"autoplay(mp-follow): host={_hostFollower.LastHostCharacter} -> bot target={_hostFollower.DesiredBotCharacter} (was {prevDesired ?? "none"})");
+                }
+            }
+
+            string? desiredChar = _hostFollower.DesiredBotCharacter;
+            string? currentChar = GetCurrentSelectedCharacterId(screen, local);
+            string hostLabel = !string.IsNullOrEmpty(_hostFollower.LastHostCharacter)
+                ? Labels.CharacterName(_hostFollower.LastHostCharacter)
+                : (zh ? "等待中" : "?");
+            string botLabel = !string.IsNullOrEmpty(currentChar ?? desiredChar)
+                ? Labels.CharacterName(currentChar ?? desiredChar!)
+                : "?";
+
+            bool needCharSwitch = !string.IsNullOrEmpty(desiredChar)
+                && !string.Equals(currentChar, desiredChar, StringComparison.OrdinalIgnoreCase)
+                && TryFindUnlockedCharButton(screen, desiredChar, out NCharacterSelectButton? targetBtn);
+
+            if (needCharSwitch)
+            {
+                LobbyStatusText = zh
+                    ? $"联机陪练 · 房主[{hostLabel}] → AI切换[{Labels.CharacterName(desiredChar!)}]"
+                    : $"MP Follow · Host[{hostLabel}] -> AI[{Labels.CharacterName(desiredChar!)}]";
+
+                if (NModalContainer.Instance?.OpenModal != null || SaveManager.Instance?.Progress?.PendingCharacterUnlock != ModelId.none)
+                {
+                    return;
+                }
+                if (_mpLobbySeenMs < 0)
+                {
+                    _mpLobbySeenMs = nowMs;
+                    _mpLobbyReadyAtMs = nowMs + 600;
+                    return;
+                }
+                if (nowMs < _mpLobbyReadyAtMs)
+                {
+                    return;
+                }
+                if (local.isReady)
+                {
+                    if (IsButtonClickable(screen._unreadyButton))
+                    {
+                        Log.Info($"autoplay(mp-follow): unreadying to follow host's previous character -> {desiredChar}");
+                        screen._unreadyButton!.ForceClick();
+                        Assist.DismissStuckHoverTips(releaseFocus: true);
+                        _mpLobbyReadyAtMs = nowMs + 350;
+                    }
+                    return;
+                }
+                if (TryFindUnlockedCharButton(screen, desiredChar, out NCharacterSelectButton? btnToSelect) && btnToSelect != null && btnToSelect.IsEnabled)
+                {
+                    Log.Info($"autoplay(mp-follow): selecting character {desiredChar} (host={_hostFollower.LastHostCharacter})");
+                    btnToSelect.Select();
+                    Assist.DismissStuckHoverTips(releaseFocus: true);
+                    _mpLobbyReadyAtMs = nowMs + 450;
+                }
+                return;
+            }
+
+            if (local.isReady)
+            {
+                LobbyStatusText = zh
+                    ? $"联机陪练 · 房主[{hostLabel}] · AI[{botLabel}] · 已准备 ({readyCount}/{count})"
+                    : $"MP Follow · Host[{hostLabel}] · AI[{botLabel}] · Ready ({readyCount}/{count})";
+                return;
+            }
+
+            LobbyStatusText = zh
+                ? $"联机陪练 · 房主[{hostLabel}] · AI[{botLabel}] · 准备中 ({readyCount}/{count})…"
+                : $"MP Follow · Host[{hostLabel}] · AI[{botLabel}] · Readying ({readyCount}/{count})…";
+
+            if (NModalContainer.Instance?.OpenModal != null || SaveManager.Instance?.Progress?.PendingCharacterUnlock != ModelId.none)
+            {
+                return;
+            }
+            if (_mpLobbySeenMs < 0)
+            {
+                _mpLobbySeenMs = nowMs;
+                _mpLobbyReadyAtMs = nowMs + 800;
+                return;
+            }
+            if (nowMs < _mpLobbyReadyAtMs)
+            {
+                return;
+            }
+            // Brief debounce while host is actively cycling characters; ready promptly once host settles or readies up.
+            double settleMs = (hasHost && hostPlayer.isReady) ? 350 : 1200;
+            if (_hostFollower.LastHostChangeMs >= 0 && nowMs - _hostFollower.LastHostChangeMs < settleMs)
+            {
+                return;
+            }
+            NButton? clientEmbark = screen._embarkButton ?? screen.GetNodeOrNull<NButton>("ConfirmButton");
+            if (IsButtonClickable(clientEmbark))
+            {
+                Log.Info($"autoplay(mp-follow): marking Ready as {currentChar ?? "default"} (host={_hostFollower.LastHostCharacter}, players={count}/{maxPlayers})");
+                clientEmbark!.ForceClick();
+                Assist.DismissStuckHoverTips(releaseFocus: true);
+                _mpLobbyReadyAtMs = nowMs + 2000;
+            }
+            return;
+        }
+
+        // Host mode (or generic AutoRestart client mode)
         if (local.isReady)
         {
             LobbyStatusText = count <= 1
@@ -1231,7 +1703,7 @@ public sealed class AutoPlay
             ? $"联机陪练房 · 自动选角并准备中 ({count}/{maxPlayers})…"
             : $"MP Lobby · selecting character & readying ({count}/{maxPlayers})…";
 
-        if (!MpHost && !AutoRestart)
+        if (!MpBotMode && !AutoRestart)
         {
             return;
         }
@@ -1263,26 +1735,17 @@ public sealed class AutoPlay
                 : Character;
             if (!string.IsNullOrEmpty(targetChar))
             {
-                string? currentChar = screen._selectedButton != null && GodotObject.IsInstanceValid(screen._selectedButton)
-                    ? screen._selectedButton.Character?.Id.Entry
-                    : local.character?.Id.Entry;
+                string? currentChar = GetCurrentSelectedCharacterId(screen, local);
                 if (!string.Equals(currentChar, targetChar, StringComparison.OrdinalIgnoreCase))
                 {
-                    Node? container = screen._charButtonContainer ?? screen.GetNodeOrNull("CharSelectButtons/ButtonContainer");
-                    if (container != null && GodotObject.IsInstanceValid(container))
+                    if (TryFindUnlockedCharButton(screen, targetChar, out NCharacterSelectButton? btn) && btn != null)
                     {
-                        NCharacterSelectButton? btn = Assist.FindAll<NCharacterSelectButton>(container)
-                            .FirstOrDefault(b => GodotObject.IsInstanceValid(b) && b.Character != null
-                                && string.Equals(b.Character.Id.Entry, targetChar, StringComparison.OrdinalIgnoreCase));
-                        if (btn != null && !btn.IsLocked && btn.Visible)
-                        {
-                            Log.Info($"autoplay(mp): selecting character {targetChar} in lobby");
-                            btn.Select();
-                        }
-                        else
-                        {
-                            Log.Warn($"autoplay(mp): target character '{targetChar}' is locked or unavailable; keeping current");
-                        }
+                        Log.Info($"autoplay(mp): selecting character {targetChar} in lobby");
+                        btn.Select();
+                    }
+                    else
+                    {
+                        Log.Warn($"autoplay(mp): target character '{targetChar}' is locked or unavailable; keeping current");
                     }
                 }
             }
@@ -1339,7 +1802,7 @@ public sealed class AutoPlay
             return;
         }
         LobbyStatusText = zh ? $"联机读档房 · 自动准备中 ({count})…" : $"MP Load Lobby · readying ({count})…";
-        if ((!MpHost && !AutoRestart) || NModalContainer.Instance?.OpenModal != null)
+        if ((!MpBotMode && !AutoRestart) || NModalContainer.Instance?.OpenModal != null)
         {
             return;
         }
