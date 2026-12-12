@@ -10,6 +10,7 @@ using MegaCrit.Sts2.Core.Entities.Potions;
 using MegaCrit.Sts2.Core.Entities.RestSite;
 using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
@@ -34,10 +35,60 @@ public static class CombatDecision
 {
     private static readonly HookCache s_hooks = new HookCache();
 
+    /// <summary>
+    /// In multiplayer, when a remote teammate opens a card-selection prompt (e.g. Acrobatics/Seek/True Grit),
+    /// their action queue is paused while the executor is idle and the local player is free to keep playing cards.
+    /// Returns true iff the local player's queue is empty and unpaused, no local action is waiting for resumption,
+    /// and every non-empty remote queue is paused (so no unpaused action is ready to execute).
+    /// </summary>
+    public static bool IsOnlyRemotePaused(ActionQueueSet? queueSet, Player me)
+    {
+        if (queueSet == null)
+        {
+            return false;
+        }
+        List<ActionQueueSet.ActionQueue>? queues = queueSet._actionQueues;
+        if (queues == null || queues.Count == 0)
+        {
+            return false;
+        }
+        ulong myId = me.NetId;
+        bool foundMine = false;
+        for (int i = 0; i < queues.Count; i++)
+        {
+            ActionQueueSet.ActionQueue q = queues[i];
+            if (q.ownerId == myId)
+            {
+                foundMine = true;
+                if (q.isPaused || q.actions.Count > 0)
+                {
+                    return false;
+                }
+            }
+            else if (!q.isPaused && q.actions.Count > 0)
+            {
+                return false;
+            }
+        }
+        var waiting = queueSet._actionsWaitingForResumption;
+        if (waiting != null && waiting.Count > 0)
+        {
+            return false;
+        }
+        return foundMine;
+    }
+
     /// <summary>SpireHost.Driver.Combat/CombatHandler.cs Enumerate (local acting seat): Ready, or the engine-wide reason.</summary>
     public static NotReady Enumerate(CombatManager cm, RunManager rm, Player player, int seatIndex, CombatContext info, Decision d)
     {
         NotReady engine = CombatReadiness.Engine(cm, rm, out CombatState? state);
+        if (engine == NotReady.QueueNotEmpty
+            && state != null
+            && state.Players.Count > 1
+            && IsOnlyRemotePaused(rm.ActionQueueSet, player))
+        {
+            engine = NotReady.Ready;
+        }
         if (engine != NotReady.Ready)
         {
             return engine;
@@ -289,8 +340,15 @@ public static class RoomDecisions
             int gen = sync.MapGenerationCount;
             for (int s = 0; s < run.Players.Count; s++)
             {
-                MapVote? vote = sync.GetVote(run.Players[s]);
-                context.SeatVotes.Add(vote.HasValue && vote.Value.mapGenerationCount == gen ? map.GetPoint(vote.Value.coord) : null);
+                try
+                {
+                    MapVote? vote = sync.GetVote(run.Players[s]);
+                    context.SeatVotes.Add(vote.HasValue && vote.Value.mapGenerationCount == gen ? map.GetPoint(vote.Value.coord) : null);
+                }
+                catch
+                {
+                    context.SeatVotes.Add(null);
+                }
             }
         }
         travelable.Sort(static (a, b) => a.coord.row != b.coord.row ? a.coord.row.CompareTo(b.coord.row) : a.coord.col.CompareTo(b.coord.col));
@@ -468,10 +526,30 @@ public static class RoomDecisions
     /// mend_target_gate == 0). Successes = the successful choices of this visit, which RestSiteSynchronizer.ChooseOption
     /// records in the run history entry of this map point (:192).
     /// </summary>
+    private static int RestSuccessCount(RunState run, Player player)
+    {
+        var entry = run.CurrentMapPointHistoryEntry;
+        if (entry?.PlayerStats == null)
+        {
+            return 0;
+        }
+        ulong id = player.NetId;
+        for (int i = 0; i < entry.PlayerStats.Count; i++)
+        {
+            var stats = entry.PlayerStats[i];
+            if (stats != null && stats.PlayerId == id)
+            {
+                return stats.RestSiteChoices?.Count ?? 0;
+            }
+        }
+        return 0;
+    }
+
     public static bool Rest(RunState run, Player player, RestContext context, Decision d, int seat = 0, bool proceedEnabled = false)
     {
-        IReadOnlyList<RestSiteOption> options = RunManager.Instance.RestSiteSynchronizer.GetOptionsForPlayer(player);
-        int successes = run.CurrentMapPointHistoryEntry?.GetEntry(player.NetId).RestSiteChoices.Count ?? 0;
+        IReadOnlyList<RestSiteOption> options = RunManager.Instance.RestSiteSynchronizer?.GetOptionsForPlayer(player)
+            ?? Array.Empty<RestSiteOption>();
+        int successes = RestSuccessCount(run, player);
         context.Options = options;
         context.Successes = successes;
         d.Reset(DecisionKind.Rest, null, actingSeat: seat, context: context);
@@ -499,7 +577,15 @@ public static class RoomDecisions
         {
             for (int s = 0; s < run.Players.Count; s++)
             {
-                context.SeatVotes.Add(sync.GetPlayerVote(run.Players[s]) ?? -1);
+                try
+                {
+                    uint? vote = sync.GetPlayerVote(run.Players[s]);
+                    context.SeatVotes.Add(vote.HasValue ? (int)vote.Value : -1);
+                }
+                catch
+                {
+                    context.SeatVotes.Add(-1);
+                }
             }
         }
         d.Reset(DecisionKind.Event, null, actingSeat: seat, context: context);
@@ -583,8 +669,15 @@ public static class RoomDecisions
         {
             for (int s = 0; s < run.Players.Count; s++)
             {
-                TreasureRoomRelicSynchronizer.PlayerVote v = sync.GetPlayerVote(run.Players[s]);
-                context.SeatVotes.Add(v.voteReceived && v.index.HasValue ? v.index.Value : -1);
+                try
+                {
+                    TreasureRoomRelicSynchronizer.PlayerVote? v = sync.GetPlayerVote(run.Players[s]);
+                    context.SeatVotes.Add(v != null && v.voteReceived && v.index.HasValue ? v.index.Value : -1);
+                }
+                catch
+                {
+                    context.SeatVotes.Add(-1);
+                }
             }
         }
         d.Reset(DecisionKind.Treasure, null, actingSeat: seat, subKind: (int)page, context: context);

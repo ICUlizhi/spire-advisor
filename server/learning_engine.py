@@ -2544,7 +2544,7 @@ def _build_macro_counterfactual_frames(
             elif rtbl == int(S.Table.POTIONS) and 0 <= rrow < len(p):
                 n_owned_p = sum(1 for i in range(len(p)) if int(p[i, int(S.PotionCol.ZONE)]) == int(S.ItemZone.OWNED))
                 new_p[rrow, int(S.PotionCol.ZONE)] = int(S.ItemZone.OWNED)
-                new_p[rrow, int(S.PotionCol.POS)] = n_owned_p
+                new_p[rrow, int(S.PotionCol.SLOT)] = n_owned_p
                 pid = int(new_p[rrow, int(S.PotionCol.POTION_ID)])
                 item_name = _pretty_id(_vocab_name(vocab, "potion", pid))
                 item_kind = "shop_potion"

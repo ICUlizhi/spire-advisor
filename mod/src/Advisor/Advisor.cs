@@ -1658,7 +1658,7 @@ public sealed class AdvisorLoop : IDisposable
             {
                 text += Labels.Chinese ? " [队友·未估]" : " [ally·unranked]";
             }
-            int k = merged.FindIndex(m => m.row.Text == text && m.row.Banned == banned && Math.Abs(m.row.DeltaLogit - delta) < 1e-5);
+            int k = merged.FindIndex(m => m.row.Text == text && m.row.Banned == banned && m.row.AllyOnly == allyOnly && Math.Abs(m.row.DeltaLogit - delta) < 1e-5);
             if (k >= 0)
             {
                 HudRow r0 = merged[k].row;
@@ -1666,7 +1666,7 @@ public sealed class AdvisorLoop : IDisposable
                 merged[k] = (r0, merged[k].count + 1, merged[k].first, merged[k].firstOrder);
                 continue;
             }
-            merged.Add((new HudRow { Text = text, Prob = prob, DeltaLogit = delta, Banned = banned }, 1, row, i));
+            merged.Add((new HudRow { Text = text, Prob = prob, DeltaLogit = delta, Banned = banned, AllyOnly = allyOnly }, 1, row, i));
         }
         merged.Sort((x, y) =>
             x.row.Banned != y.row.Banned ? x.row.Banned.CompareTo(y.row.Banned) :
@@ -1937,9 +1937,19 @@ public sealed class AdvisorLoop : IDisposable
             int maxMarks = _cfg.HighlightTopK;
             for (int i = 0; i < merged.Count && ranked.Count < maxMarks; i++)
             {
-                if (!merged[i].row.Banned)
+                if (!merged[i].row.Banned && !merged[i].row.AllyOnly)
                 {
                     ranked.Add((merged[i].first, merged[i].row.Prob));
+                }
+            }
+            if (ranked.Count == 0)
+            {
+                for (int i = 0; i < merged.Count && ranked.Count < maxMarks; i++)
+                {
+                    if (!merged[i].row.Banned)
+                    {
+                        ranked.Add((merged[i].first, merged[i].row.Prob));
+                    }
                 }
             }
         }
