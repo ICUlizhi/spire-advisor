@@ -148,6 +148,8 @@ public sealed class AutoPlay : IDisposable
     private StartRunLobby? _trackedHostLobby;
     private ulong _lastHandledInviteLobbyId;
     private double _lastHandledInviteMs = -60_000;
+    private string _lastMpJoinError = "";
+    private double _lastMpJoinErrorUntilMs;
     private double _joinScreenIdleSinceMs = -1;
     private double _mpAloneSinceMs = -1;
     private bool _mpAbandoningEmptyRun;
@@ -246,6 +248,8 @@ public sealed class AutoPlay : IDisposable
         _configuredLobby = null;
         _trackedHostLobby = null;
         _hostFollower.Reset();
+        _lastMpJoinError = "";
+        _lastMpJoinErrorUntilMs = 0;
         _joinScreenIdleSinceMs = -1;
         _errorModalSeenMs = -1;
         _mpActionCooldownUntilMs = 0;
@@ -349,7 +353,12 @@ public sealed class AutoPlay : IDisposable
             if (_errorModalSeenMs < 0)
             {
                 _errorModalSeenMs = nowMs;
-                Log.Warn("autoplay(mp): detected NErrorPopup; will auto-dismiss and recover");
+                string errTitle = string.IsNullOrWhiteSpace(errPopup._title) ? "Error" : errPopup._title.Trim();
+                string errBody = string.IsNullOrWhiteSpace(errPopup._body) ? "" : errPopup._body.Trim().Replace("\n", " ");
+                if (errBody.Length > 60) errBody = errBody.Substring(0, 60) + "…";
+                _lastMpJoinError = string.IsNullOrEmpty(errBody) ? errTitle : $"{errTitle}: {errBody}";
+                _lastMpJoinErrorUntilMs = nowMs + 15_000;
+                Log.Warn($"autoplay(mp): detected NErrorPopup ({_lastMpJoinError}); will auto-dismiss and recover");
             }
             LobbyStatusText = Labels.Chinese ? "联机陪练：检测到网络/大厅提示，自动恢复中…" : "MP Bot: dismissing network error popup…";
             if (nowMs - _errorModalSeenMs >= 2000 && nowMs - _lastMpModalDismissMs >= 1000)
@@ -521,13 +530,22 @@ public sealed class AutoPlay : IDisposable
                 // 4) Multiplayer Sparring (Auto-Invite) standby on Main Menu (when MpHost is OFF).
                 if (MpSparring && !MpHost)
                 {
-                    LobbyStatusText = _inviteWatcher.IsRegistered
-                        ? (Labels.Chinese
-                            ? "联机陪练待命中 · 收到 Steam 邀请将立即加入"
-                            : "MP Sparring armed · auto-joining Steam invites")
-                        : (Labels.Chinese
-                            ? "联机陪练待命中 · 等待 Steam 邀请通道就绪…"
-                            : "MP Sparring armed · waiting for Steam invite listener…");
+                    if (!string.IsNullOrEmpty(_lastMpJoinError) && nowMs < _lastMpJoinErrorUntilMs)
+                    {
+                        LobbyStatusText = Labels.Chinese
+                            ? $"上次加入失败({_lastMpJoinError}) · 继续等待 Steam 邀请"
+                            : $"Last join failed ({_lastMpJoinError}) · waiting for invite";
+                    }
+                    else
+                    {
+                        LobbyStatusText = _inviteWatcher.IsRegistered
+                            ? (Labels.Chinese
+                                ? "联机陪练待命中 · 收到 Steam 邀请将立即加入"
+                                : "MP Sparring armed · auto-joining Steam invites")
+                            : (Labels.Chinese
+                                ? "联机陪练待命中 · 等待 Steam 邀请通道就绪…"
+                                : "MP Sparring armed · waiting for Steam invite listener…");
+                    }
                     _menuSeenMs = -1;
                     return;
                 }
@@ -1303,6 +1321,14 @@ public sealed class AutoPlay : IDisposable
             {
                 return;
             }
+            // Clear any leftover NErrorPopup from a previous failed join before starting a new JoinToHost,
+            // preventing "[WARN] There's another modal already open."
+            if (NModalContainer.Instance?.OpenModal is NErrorPopup staleErr)
+            {
+                TryDismissErrorPopup(staleErr);
+                await Assist.Frames(4);
+            }
+            _lastMpJoinError = "";
             SteamClientConnectionInitializer conn = SteamClientConnectionInitializer.FromLobby(invite.LobbyId);
             ulong? inviter = invite.InviterId != 0 ? invite.InviterId : (ulong?)null;
             Task joinTask = SteamJoinCallbackHandler.JoinToHost(invite.LobbyId, inviter, conn);
@@ -1541,6 +1567,7 @@ public sealed class AutoPlay : IDisposable
             return;
         }
         _mpLobbyDisconnectedSinceMs = -1;
+        _lastMpJoinError = "";
         if (!TryGetLocalLobbyPlayer(lobby, out StartRunLobbyPlayer local))
         {
             LobbyStatusText = zh ? "联机陪练：同步大厅席位中…" : "MP Bot: syncing lobby slot…";
