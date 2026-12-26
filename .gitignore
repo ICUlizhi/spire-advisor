@@ -19,6 +19,9 @@ mod/refs/*.dll
 *.onnx
 *.safetensors
 
+# Independent rollout host builds and local trajectory archives
+.rollout/
+
 # Python artifacts
 __pycache__/
 *.py[cod]

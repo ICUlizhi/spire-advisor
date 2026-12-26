@@ -3,6 +3,7 @@ using System.Linq;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using Godot;
+using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Characters;
@@ -26,6 +27,8 @@ using MegaCrit.Sts2.Core.Nodes.Screens.GameOverScreen;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Nodes.Screens.Shops;
+using MegaCrit.Sts2.Core.Nodes.Screens.Timeline;
+using MegaCrit.Sts2.Core.Nodes.Screens.Timeline.UnlockScreens;
 using MegaCrit.Sts2.Core.Platform.Steam;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
@@ -84,11 +87,15 @@ public sealed class MpHostCharacterFollower
 /// Watchable, human-paced auto-play driver (toggled live via F10, disabled by default).
 /// Executes the advisor's Top-1 recommendation strictly through the game's normal UI entry points
 /// with configurable pacing delays and optional auto-restart (disabled by default).
+/// Combat-only mode leaves every non-combat decision and all menu/run lifecycle actions to the player.
 /// Never modifies saves, profiles, or RNG seeds.
 /// </summary>
-public sealed class AutoPlay : IDisposable
+public sealed partial class AutoPlay : IDisposable
 {
     public bool Enabled { get; set; }
+    public string DecisionMode { get; private set; } = "FULL";
+    public bool CombatOnly => Config.NormalizeAutoplayDecisionMode(DecisionMode) != "FULL";
+    public bool SlEnabled => Config.NormalizeAutoplayDecisionMode(DecisionMode) == "SL";
     public bool AutoRestart { get; set; }
     public string RestartGameMode { get; set; } = "AUTO";
     public bool MpSparring { get; set; }
@@ -162,6 +169,7 @@ public sealed class AutoPlay : IDisposable
     private StartRunLobby? _configuredLobby;
     private double _errorModalSeenMs = -1;
     private double _lastMpModalDismissMs = -10000;
+    private double _lastTimelineActionMs = -10000;
     private double _mpActionCooldownUntilMs;
 
     // Hover-tooltip hygiene during auto-play (never hijacks OS mouse cursor)
@@ -183,6 +191,7 @@ public sealed class AutoPlay : IDisposable
 
     public void Dispose()
     {
+        StopCombatSolver();
         _inviteWatcher.Dispose();
     }
 
@@ -192,6 +201,18 @@ public sealed class AutoPlay : IDisposable
         bool prevAutoRestart = AutoRestart;
         bool prevMpSparring = MpSparring;
         bool prevMpHost = MpHost;
+        string prevDecisionMode = DecisionMode;
+        DecisionMode = Config.NormalizeAutoplayDecisionMode(cfg.AutoplayDecisionMode);
+        int prevSn = SolverNormalSeconds, prevSe = SolverEliteSeconds, prevSb = SolverBossSeconds, prevSd = SolverDop;
+        SolverNormalSeconds = Math.Clamp(cfg.AutoplaySolverNormalSeconds, 5, 600);
+        SolverEliteSeconds = Math.Clamp(cfg.AutoplaySolverEliteSeconds, 5, 600);
+        SolverBossSeconds = Math.Clamp(cfg.AutoplaySolverBossSeconds, 5, 600);
+        SolverDop = Math.Clamp(cfg.AutoplaySolverDop, 0, 16);
+        SolverPolicyFallback = cfg.AutoplaySolverPolicyFallback;
+        if (prevSn != SolverNormalSeconds || prevSe != SolverEliteSeconds || prevSb != SolverBossSeconds || prevSd != SolverDop)
+        {
+            MarkSlDelegationDirty();
+        }
         AutoRestart = cfg.AutoplayAutoRestart;
         MpSparring = cfg.AutoplayMpSparring;
         MpHost = cfg.AutoplayMpHost;
@@ -226,10 +247,30 @@ public sealed class AutoPlay : IDisposable
         MenuStartMs = Math.Clamp(cfg.AutoplayDelayMenuStartMs, 500, 30000);
         HoverClearMs = Math.Clamp(cfg.AutoplayHoverClearMs, 0, 10000);
         DoubleClickGuardMs = Math.Clamp(cfg.AutoplayDoubleClickGuardMs, 500, 15000);
+        if (prevDecisionMode != DecisionMode)
+        {
+            ResetPending();
+        }
+    }
+
+    private static bool IsCombatActive()
+    {
+        return NRun.Instance != null && CombatManager.Instance.IsInProgress;
+    }
+
+    public static bool AllowsDecision(string mode, DecisionKind kind, bool combatInProgress)
+    {
+        string normalized = Config.NormalizeAutoplayDecisionMode(mode);
+        if (normalized != "COMBAT" && normalized != "SL")
+        {
+            return true;
+        }
+        return kind == DecisionKind.Combat || (kind == DecisionKind.CardSelect && combatInProgress);
     }
 
     public void ResetPending()
     {
+        ResetSlSearch();
         _pendingSig = 0;
         _plannedLabel = "";
         _gameOverSeenMs = -1;
@@ -308,7 +349,7 @@ public sealed class AutoPlay : IDisposable
             _simpleCardsViewSeenMs = -1;
             return;
         }
-        if (HoverClearMs > 0)
+        if (HoverClearMs > 0 && (!CombatOnly || IsCombatActive()))
         {
             UpdateHoverHygiene(nowMs);
         }
@@ -318,7 +359,7 @@ public sealed class AutoPlay : IDisposable
         }
 
         // Auto-dismiss first-time tutorial modals (NFtue) ONLY while AutoPlay is enabled, via normal button ForceClick.
-        if (NModalContainer.Instance?.OpenModal is NFtue && nowMs - _lastFtueDismissMs >= 600)
+        if ((!CombatOnly || IsCombatActive()) && NModalContainer.Instance?.OpenModal is NFtue && nowMs - _lastFtueDismissMs >= 600)
         {
             if (Assist.TryDismissFtueModal())
             {
@@ -330,7 +371,7 @@ public sealed class AutoPlay : IDisposable
         }
 
         // In MP Bot mode (Sparring or Auto-Host), dismiss first-time multiplayer warning popups (click Ignore/NoButton to proceed).
-        if (MpBotMode && NModalContainer.Instance?.OpenModal is NMultiplayerWarningPopup && nowMs - _lastMpModalDismissMs >= 600)
+        if (!CombatOnly && MpBotMode && NModalContainer.Instance?.OpenModal is NMultiplayerWarningPopup && nowMs - _lastMpModalDismissMs >= 600)
         {
             if (TryDismissMpWarningPopup())
             {
@@ -348,13 +389,13 @@ public sealed class AutoPlay : IDisposable
         bool isRealGameOver = run != null && (RunManager.Instance.HasRunEnded || (run.IsGameOver && NOverlayStack.Instance?.Peek() is NGameOverScreen));
 
         // Instant Steam invite auto-accept when Sparring or Auto-Host bot mode is active!
-        if (MpBotMode && TryHandlePendingSteamInvite(run, isRealGameOver, nowMs))
+        if (!CombatOnly && MpBotMode && TryHandlePendingSteamInvite(run, isRealGameOver, nowMs))
         {
             return;
         }
 
         // In 24/7 MP Bot mode, recover from transient Steam/network error modals once disconnected or on menu.
-        if (MpBotMode && NModalContainer.Instance?.OpenModal is NErrorPopup errPopup
+        if (!CombatOnly && MpBotMode && NModalContainer.Instance?.OpenModal is NErrorPopup errPopup
             && (run == null || !RunManager.Instance.IsInProgress || !(RunManager.Instance.NetService?.IsConnected ?? true)))
         {
             if (_errorModalSeenMs < 0)
@@ -392,6 +433,10 @@ public sealed class AutoPlay : IDisposable
 
         if (run != null && isRealGameOver)
         {
+            if (_slSolverDriving)
+            {
+                StopCombatSolver();
+            }
             _pendingSig = 0;
             _menuSeenMs = -1;
             _openedShopInventory = null;
@@ -399,7 +444,7 @@ public sealed class AutoPlay : IDisposable
             _mpAbandoningEmptyRun = false;
             RunStatusText = "";
             bool wasMp = run.Players.Count > 1 || (RunManager.Instance.NetService?.Type.IsMultiplayer() ?? false);
-            bool shouldHandleGameOver = MpBotMode || AutoRestart;
+            bool shouldHandleGameOver = !CombatOnly && (MpBotMode || AutoRestart);
             if (!shouldHandleGameOver || ReferenceEquals(_handledGameOverRun, run))
             {
                 return;
@@ -430,18 +475,38 @@ public sealed class AutoPlay : IDisposable
         }
         _gameOverSeenMs = -1;
 
+        if (run != null && SlEnabled && TryDriveCombatSolver(loop, run))
+        {
+            return;
+        }
+
         if (run == null)
         {
+            if (_slSolverDriving)
+            {
+                StopCombatSolver();
+            }
             _openedShopInventory = null;
             _pendingSig = 0;
             _mpAloneSinceMs = -1;
             _mpAbandoningEmptyRun = false;
             RunStatusText = "";
+            if (CombatOnly)
+            {
+                LobbyStatusText = Labels.Chinese ? "仅战斗自动 · 请手动开局或继续对局" : "Combat-only Auto · start or continue a run manually";
+                return;
+            }
 
             NMainMenu? mm = NGame.Instance?.MainMenu;
             if (mm != null && GodotObject.IsInstanceValid(mm) && mm.IsVisibleInTree())
             {
                 NSubmenu? topSub = mm.SubmenuStack?.Peek();
+
+                if (topSub is NTimelineScreen timeline && (MpBotMode || AutoRestart))
+                {
+                    TickTimeline(timeline, nowMs);
+                    return;
+                }
 
                 // 1) Already inside a Multiplayer Character Select Lobby (Host or Client): auto-select & Ready up!
                 if (topSub is NCharacterSelectScreen charScreen && GodotObject.IsInstanceValid(charScreen)
@@ -475,7 +540,7 @@ public sealed class AutoPlay : IDisposable
                 _hostFollower.Reset();
 
                 // If a previous invite join failed and left NJoinFriendScreen open & idle, back out cleanly.
-                if (MpBotMode && topSub is NJoinFriendScreen joinScreen && GodotObject.IsInstanceValid(joinScreen)
+                if (!CombatOnly && MpBotMode && topSub is NJoinFriendScreen joinScreen && GodotObject.IsInstanceValid(joinScreen)
                     && !joinScreen._isJoining && NModalContainer.Instance?.OpenModal == null)
                 {
                     if (_joinScreenIdleSinceMs < 0)
@@ -581,7 +646,7 @@ public sealed class AutoPlay : IDisposable
 
         // 24/7 MP Host empty-run watchdog: if all human teammates disconnect/abandon a hosted MP run
         // for 60 continuous seconds, cleanly abandon the deserted run so the bot immediately hosts a fresh room.
-        if (MpHost && run.Players.Count > 1 && RunManager.Instance.NetService?.Type == NetGameType.Host)
+        if (!CombatOnly && MpHost && run.Players.Count > 1 && RunManager.Instance.NetService?.Type == NetGameType.Host)
         {
             RunLobby? rl = RunManager.Instance.RunLobby;
             int connectedPeers = rl?.Players?.Count ?? run.Players.Count;
@@ -680,7 +745,7 @@ public sealed class AutoPlay : IDisposable
         // Auto-dismiss read-only card summary capstones (e.g. Pandora's Box NSimpleCardsViewScreen)
         // after a watchable showcase delay so players see the transformed cards without stalling Auto-Play.
         // Never touches player-opened Pause / Deck / Settings capstones.
-        if (NCapstoneContainer.Instance?.CurrentCapstoneScreen is NSimpleCardsViewScreen cardsView
+        if (!CombatOnly && NCapstoneContainer.Instance?.CurrentCapstoneScreen is NSimpleCardsViewScreen cardsView
             && GodotObject.IsInstanceValid(cardsView))
         {
             _pendingSig = 0;
@@ -725,6 +790,21 @@ public sealed class AutoPlay : IDisposable
         }
 
         Decision d = scan.Decision;
+        if (!AllowsDecision(DecisionMode, d.Kind, IsCombatActive()))
+        {
+            _pendingSig = 0;
+            _awaitingExecOutcome = false;
+            RunStatusText = SlEnabled
+                ? (Labels.Chinese ? $"求解器模式 · {Labels.Kind(d.Kind)}由你操作" : $"Solver mode · {Labels.Kind(d.Kind)} is yours")
+                : (Labels.Chinese ? $"仅战斗自动 · {Labels.Kind(d.Kind)}由你操作" : $"Combat-only Auto · {Labels.Kind(d.Kind)} is yours");
+            return;
+        }
+        if (CombatOnly)
+        {
+            RunStatusText = SlEnabled
+                ? SlPolicyDrivingStatusText
+                : (Labels.Chinese ? "仅战斗自动 · AI 正在执行战斗决策" : "Combat-only Auto · AI is handling combat");
+        }
 
         // Ancient dialogue (e.g. Neow) fast advance: click the dialogue hitbox with short ~350ms pacing
         // WITHOUT recording _lastExecSig so multi-line introductions never stall for DoubleClickGuardMs per line.
@@ -991,18 +1071,25 @@ public sealed class AutoPlay : IDisposable
         return true;
     }
 
-    private static async Task<bool> WaitUntil(Func<bool> cond, double timeoutSeconds)
+    private async Task<bool> WaitUntil(Func<bool> cond, double timeoutSeconds)
     {
         double deadline = Time.GetTicksMsec() / 1000.0 + timeoutSeconds;
-        while (!cond())
+        while (true)
         {
+            if (CombatOnly)
+            {
+                throw new OperationCanceledException();
+            }
+            if (cond())
+            {
+                return true;
+            }
             if (Time.GetTicksMsec() / 1000.0 > deadline)
             {
                 return false;
             }
             await Assist.Frames(2);
         }
-        return true;
     }
 
     private async Task WaitMsResponsive(int totalMs)
@@ -1014,7 +1101,15 @@ public sealed class AutoPlay : IDisposable
         double endTick = (double)Time.GetTicksMsec() + totalMs;
         while (Enabled && (double)Time.GetTicksMsec() < endTick)
         {
+            if (CombatOnly)
+            {
+                throw new OperationCanceledException();
+            }
             await Assist.Frames(3);
+        }
+        if (CombatOnly)
+        {
+            throw new OperationCanceledException();
         }
     }
 
@@ -1048,7 +1143,7 @@ public sealed class AutoPlay : IDisposable
             _openedShopInventory = null;
             NGameOverScreen? go = null;
             await WaitUntil(() => (go = NOverlayStack.Instance?.Peek() as NGameOverScreen) != null || !RunManager.Instance.IsInProgress, 20);
-            if (!Enabled || (!AutoRestart && !MpBotMode))
+            if (!Enabled || CombatOnly || (!AutoRestart && !MpBotMode))
             {
                 return;
             }
@@ -1057,7 +1152,7 @@ public sealed class AutoPlay : IDisposable
                 NGameOverContinueButton? cont = go._continueButton ?? Assist.FindAll<NGameOverContinueButton>(go).FirstOrDefault();
                 if (cont != null && await WaitUntil(() => !GodotObject.IsInstanceValid(go) || (GodotObject.IsInstanceValid(cont) && cont.IsEnabled && cont.IsVisibleInTree()), 20))
                 {
-                    if (!Enabled || (!AutoRestart && !MpBotMode)) return;
+                    if (!Enabled || CombatOnly || (!AutoRestart && !MpBotMode)) return;
                     if (GodotObject.IsInstanceValid(go) && GodotObject.IsInstanceValid(cont) && cont.IsEnabled && cont.IsVisibleInTree())
                     {
                         cont.ForceClick();
@@ -1076,7 +1171,7 @@ public sealed class AutoPlay : IDisposable
                     bool mmReady = mmBtn != null && GodotObject.IsInstanceValid(mmBtn) && mmBtn.Visible && mmBtn.IsEnabled;
                     return lbReady || mmReady;
                 }, 35);
-                if (!Enabled || (!AutoRestart && !MpBotMode))
+                if (!Enabled || CombatOnly || (!AutoRestart && !MpBotMode))
                 {
                     return;
                 }
@@ -1089,13 +1184,13 @@ public sealed class AutoPlay : IDisposable
                         mmBtn = go._mainMenuButton ?? Assist.FindAll<NReturnToMainMenuButton>(go).FirstOrDefault();
                         return mmBtn != null && GodotObject.IsInstanceValid(mmBtn) && mmBtn.Visible && mmBtn.IsEnabled;
                     }, 20);
-                    if (!Enabled || (!AutoRestart && !MpBotMode))
+                    if (!Enabled || CombatOnly || (!AutoRestart && !MpBotMode))
                     {
                         return;
                     }
                 }
                 await WaitMsResponsive(GameOverMs);
-                if (!Enabled || (!AutoRestart && !MpBotMode))
+                if (!Enabled || CombatOnly || (!AutoRestart && !MpBotMode))
                 {
                     return;
                 }
@@ -1107,11 +1202,11 @@ public sealed class AutoPlay : IDisposable
 
             await WaitUntil(() => !RunManager.Instance.IsInProgress, 30);
             await Assist.Frames(25);
-            if (!Enabled || (!AutoRestart && !MpBotMode))
+            if (!Enabled || CombatOnly || (!AutoRestart && !MpBotMode))
             {
                 return;
             }
-            if (MpBotMode && NModalContainer.Instance?.OpenModal is NErrorPopup postErr)
+            if (!CombatOnly && MpBotMode && NModalContainer.Instance?.OpenModal is NErrorPopup postErr)
             {
                 TryDismissErrorPopup(postErr);
                 await Assist.Frames(10);
@@ -1127,26 +1222,30 @@ public sealed class AutoPlay : IDisposable
                 return;
             }
             await Assist.Frames(20);
-            if (!Enabled || (!AutoRestart && !MpBotMode))
+            if (!Enabled || CombatOnly || (!AutoRestart && !MpBotMode))
             {
                 return;
             }
-            if (MpBotMode && NModalContainer.Instance?.OpenModal is NErrorPopup menuErr)
+            if (!CombatOnly && MpBotMode && NModalContainer.Instance?.OpenModal is NErrorPopup menuErr)
             {
                 TryDismissErrorPopup(menuErr);
                 await Assist.Frames(10);
             }
             mm = NGame.Instance?.MainMenu;
             NSubmenu? postSub = mm != null && GodotObject.IsInstanceValid(mm) ? mm.SubmenuStack?.Peek() : null;
+            if (postSub is NTimelineScreen)
+            {
+                Log.Info("autoplay: processing post-run timeline unlocks before relaunching");
+                return;
+            }
             if (postSub != null && !(MpHost && postSub is NMultiplayerSubmenu or NMultiplayerHostSubmenu))
             {
-                // E.g. NTimelineScreen opened for discovered epochs; never hijack player submenus.
                 Log.Info($"autoplay: main menu submenu ({postSub.GetType().Name}) is open after game over; skipping auto-launch");
                 return;
             }
             if (MpHost)
             {
-                if (!await LaunchMultiplayerHostOnMenuAsync() && Enabled && MpHost)
+                if (!await LaunchMultiplayerHostOnMenuAsync() && Enabled && !CombatOnly && MpHost)
                 {
                     RecordMenuFailure();
                 }
@@ -1157,16 +1256,17 @@ public sealed class AutoPlay : IDisposable
             }
             else if (AutoRestart && !wasMp)
             {
-                if (!await LaunchSoloRunOnMenuAsync() && Enabled && AutoRestart)
+                if (!await LaunchSoloRunOnMenuAsync() && Enabled && !CombatOnly && AutoRestart)
                 {
                     RecordMenuFailure();
                 }
             }
         }
+        catch (OperationCanceledException) { }
         catch (Exception e)
         {
             Log.Error("autoplay post-run restart failed: " + e);
-            if (Enabled && (AutoRestart || MpBotMode))
+            if (Enabled && !CombatOnly && (AutoRestart || MpBotMode))
             {
                 RecordMenuFailure();
             }
@@ -1181,19 +1281,20 @@ public sealed class AutoPlay : IDisposable
     {
         try
         {
-            if (Enabled && AutoRestart && !MpBotMode)
+            if (Enabled && !CombatOnly && AutoRestart && !MpBotMode)
             {
                 bool started = await LaunchSoloRunOnMenuAsync();
-                if (!started && Enabled && AutoRestart && !MpBotMode)
+                if (!started && Enabled && !CombatOnly && AutoRestart && !MpBotMode)
                 {
                     RecordMenuFailure();
                 }
             }
         }
+        catch (OperationCanceledException) { }
         catch (Exception e)
         {
             Log.Error("autoplay menu start failed: " + e);
-            if (Enabled && AutoRestart && !MpBotMode)
+            if (Enabled && !CombatOnly && AutoRestart && !MpBotMode)
             {
                 RecordMenuFailure();
             }
@@ -1208,19 +1309,20 @@ public sealed class AutoPlay : IDisposable
     {
         try
         {
-            if (Enabled && MpHost)
+            if (Enabled && !CombatOnly && MpHost)
             {
                 bool hosted = await LaunchMultiplayerHostOnMenuAsync();
-                if (!hosted && Enabled && MpHost)
+                if (!hosted && Enabled && !CombatOnly && MpHost)
                 {
                     RecordMenuFailure();
                 }
             }
         }
+        catch (OperationCanceledException) { }
         catch (Exception e)
         {
             Log.Error("autoplay(mp-host) menu host failed: " + e);
-            if (Enabled && MpHost)
+            if (Enabled && !CombatOnly && MpHost)
             {
                 RecordMenuFailure();
             }
@@ -1310,7 +1412,7 @@ public sealed class AutoPlay : IDisposable
     {
         try
         {
-            if (!Enabled || !MpBotMode)
+            if (!Enabled || CombatOnly || !MpBotMode)
             {
                 return;
             }
@@ -1323,7 +1425,7 @@ public sealed class AutoPlay : IDisposable
             double lastClickMs = -10000;
             await WaitUntil(() =>
             {
-                if (joinTask.IsCompleted || !Enabled || !MpBotMode)
+                if (joinTask.IsCompleted || !Enabled || CombatOnly || !MpBotMode)
                 {
                     return true;
                 }
@@ -1363,6 +1465,7 @@ public sealed class AutoPlay : IDisposable
             _mpLobbySeenMs = -1;
             Log.Info($"autoplay(mp-invite): finished join flow for lobby={invite.LobbyId}");
         }
+        catch (OperationCanceledException) { }
         catch (Exception e)
         {
             Log.Warn("autoplay(mp-invite) join failed: " + e.Message);
@@ -1527,13 +1630,74 @@ public sealed class AutoPlay : IDisposable
         }
     }
 
+    private void TickTimeline(NTimelineScreen screen, double nowMs)
+    {
+        bool zh = Labels.Chinese;
+        LobbyStatusText = zh ? "正在确认通关解锁，完成后自动重开…" : "Confirming timeline unlocks before relaunching…";
+        if (nowMs - _lastTimelineActionMs < 650)
+        {
+            return;
+        }
+
+        if (screen.CurrentUnlockScreen is { } unlock && GodotObject.IsInstanceValid(unlock) && unlock.IsVisibleInTree())
+        {
+            TryTimelineClick(unlock.GetNodeOrNull<NUnlockConfirmButton>("ConfirmButton"),
+                zh ? "确认解锁奖励" : "confirm unlock reward", nowMs);
+            return;
+        }
+
+        NTimelineTutorial? tutorial = Assist.FindAll<NTimelineTutorial>(screen).FirstOrDefault(Assist.Clickable);
+        if (tutorial != null)
+        {
+            TryTimelineClick(Assist.FindAll<NAcknowledgeButton>(tutorial).FirstOrDefault(IsButtonClickable),
+                zh ? "确认时间线教程" : "acknowledge timeline tutorial", nowMs);
+            return;
+        }
+
+        NEpochInspectScreen? inspect = screen.GetNodeOrNull<NEpochInspectScreen>("%EpochInspectScreen");
+        if (inspect != null && inspect.IsVisibleInTree())
+        {
+            TryTimelineClick(inspect.GetNodeOrNull<NCloseButton>("%CloseButton"),
+                zh ? "继续解锁剧情" : "continue epoch reveal", nowMs);
+            return;
+        }
+
+        NEpochSlot? pending = Assist.FindAll<NEpochSlot>(screen)
+            .FirstOrDefault(slot => slot.State == EpochSlotState.Obtained && slot.HasSpawned && IsButtonClickable(slot));
+        if (pending != null)
+        {
+            TryTimelineClick(pending, $"{(zh ? "解锁节点" : "reveal epoch")} {pending.model.Id}", nowMs);
+            return;
+        }
+
+        if (SaveManager.Instance.GetDiscoveredEpochCount() == 0
+            && TryTimelineClick(screen.GetNodeOrNull<NBackButton>("BackButton"),
+                zh ? "解锁完成，返回主菜单" : "timeline complete; return to main menu", nowMs))
+        {
+            LobbyStatusText = zh ? "通关解锁已确认，准备自动重开…" : "Timeline complete; preparing to relaunch…";
+        }
+    }
+
+    private bool TryTimelineClick(NButton? button, string description, double nowMs)
+    {
+        if (!IsButtonClickable(button))
+        {
+            return false;
+        }
+        Log.Info("autoplay(timeline): " + description);
+        button!.ForceClick();
+        Assist.DismissStuckHoverTips(releaseFocus: true);
+        _lastTimelineActionMs = nowMs;
+        return true;
+    }
+
     private void TickMultiplayerCharSelectLobby(NCharacterSelectScreen screen, StartRunLobby lobby, double nowMs)
     {
         bool zh = Labels.Chinese;
         if (lobby.NetService == null || !lobby.NetService.IsConnected)
         {
             LobbyStatusText = zh ? "联机陪练：等待联机大厅就绪…" : "MP Bot: connecting lobby…";
-            if (MpBotMode && NModalContainer.Instance?.OpenModal == null)
+            if (!CombatOnly && MpBotMode && NModalContainer.Instance?.OpenModal == null)
             {
                 if (_mpLobbyDisconnectedSinceMs < 0)
                 {
@@ -1901,12 +2065,12 @@ public sealed class AutoPlay : IDisposable
 
             bool openedMp = await WaitUntil(() =>
             {
-                if (!GodotObject.IsInstanceValid(mm) || !Enabled || !MpHost) return true;
+                if (!GodotObject.IsInstanceValid(mm) || !Enabled || CombatOnly || !MpHost) return true;
                 TryDismissTransientModals();
                 return mm.SubmenuStack?.Peek() is NMultiplayerSubmenu or NMultiplayerHostSubmenu or NCharacterSelectScreen
                     || NModalContainer.Instance?.OpenModal is NErrorPopup;
             }, 15);
-            if (!openedMp || !Enabled || !MpHost || !GodotObject.IsInstanceValid(mm))
+            if (!openedMp || !Enabled || CombatOnly || !MpHost || !GodotObject.IsInstanceValid(mm))
             {
                 return false;
             }
@@ -1918,66 +2082,34 @@ public sealed class AutoPlay : IDisposable
             top = mm.SubmenuStack?.Peek();
         }
 
-        // Step 2: On NMultiplayerSubmenu -> clear any leftover MP save if needed, then click Host.
+        // Step 2: On NMultiplayerSubmenu -> resume an existing run or click Host.
         if (top is NMultiplayerSubmenu mpSub && GodotObject.IsInstanceValid(mpSub))
         {
             bool buttonsReady = await WaitUntil(() =>
             {
-                if (!GodotObject.IsInstanceValid(mpSub) || !Enabled || !MpHost) return true;
+                if (!GodotObject.IsInstanceValid(mpSub) || !Enabled || CombatOnly || !MpHost) return true;
                 TryDismissTransientModals();
                 if (mpSub._loadingOverlay != null && GodotObject.IsInstanceValid(mpSub._loadingOverlay) && mpSub._loadingOverlay.Visible)
                 {
                     return false;
                 }
-                return IsButtonClickable(mpSub._hostButton) || IsButtonClickable(mpSub._abandonButton);
+                return IsButtonClickable(mpSub._hostButton) || IsButtonClickable(mpSub._loadButton) || IsButtonClickable(mpSub._abandonButton);
             }, 12);
-            if (!buttonsReady || !Enabled || !MpHost || !GodotObject.IsInstanceValid(mpSub))
+            if (!buttonsReady || !Enabled || CombatOnly || !MpHost || !GodotObject.IsInstanceValid(mpSub))
             {
                 return false;
             }
 
-            // If a stale leftover multiplayer save exists, Host is hidden and Load/Abandon are shown.
-            // Abandon the stale save so we can host a fresh open room that any friend can join.
-            if (!IsButtonClickable(mpSub._hostButton) && IsButtonClickable(mpSub._abandonButton))
+            if (!IsButtonClickable(mpSub._hostButton) && IsButtonClickable(mpSub._loadButton))
             {
-                LobbyStatusText = Labels.Chinese ? "联机陪练：清理残留多人存档…" : "MP Host: clearing stale multiplayer save…";
-                Log.Info("autoplay(mp-host): abandoning stale multiplayer save to host a fresh open lobby");
-                mpSub._abandonButton!.ForceClick();
-
-                bool popupOpened = await WaitUntil(() =>
-                    !Enabled || !MpHost || !GodotObject.IsInstanceValid(mpSub)
-                    || NModalContainer.Instance?.OpenModal is NGenericPopup
-                    || IsButtonClickable(mpSub._hostButton), 10);
-                if (!popupOpened || !Enabled || !MpHost || !GodotObject.IsInstanceValid(mpSub))
-                {
-                    return false;
-                }
-                if (NModalContainer.Instance?.OpenModal is NGenericPopup confirmPopup && GodotObject.IsInstanceValid(confirmPopup))
-                {
-                    NButton? yesBtn = null;
-                    if (!await WaitUntil(() =>
-                    {
-                        if (!GodotObject.IsInstanceValid(confirmPopup)) return true;
-                        yesBtn = confirmPopup._verticalPopup?.YesButton;
-                        return IsButtonClickable(yesBtn);
-                    }, 6))
-                    {
-                        return false;
-                    }
-                    if (!Enabled || !MpHost) return false;
-                    if (GodotObject.IsInstanceValid(confirmPopup) && IsButtonClickable(yesBtn))
-                    {
-                        yesBtn!.ForceClick();
-                    }
-                }
-                bool hostRevealed = await WaitUntil(() =>
-                    !Enabled || !MpHost || !GodotObject.IsInstanceValid(mpSub)
-                    || (NModalContainer.Instance?.OpenModal == null && IsButtonClickable(mpSub._hostButton)), 15);
-                if (!hostRevealed || !Enabled || !MpHost || !GodotObject.IsInstanceValid(mpSub))
-                {
-                    return false;
-                }
-                await Assist.Frames(6);
+                LobbyStatusText = Labels.Chinese ? "联机陪练：读取多人存档…" : "MP Host: resuming saved multiplayer run…";
+                Log.Info("autoplay(mp-host): resuming saved multiplayer run through the load lobby");
+                mpSub._loadButton!.ForceClick();
+                bool loadOpened = await WaitUntil(() =>
+                    !Enabled || CombatOnly || !MpHost || !GodotObject.IsInstanceValid(mm)
+                    || mm.SubmenuStack?.Peek() is NMultiplayerLoadGameScreen
+                    || NModalContainer.Instance?.OpenModal is NErrorPopup, 15);
+                return loadOpened && Enabled && !CombatOnly && MpHost && mm.SubmenuStack?.Peek() is NMultiplayerLoadGameScreen;
             }
 
             if (!IsButtonClickable(mpSub._hostButton))
@@ -1991,7 +2123,7 @@ public sealed class AutoPlay : IDisposable
 
             bool advanced = await WaitUntil(() =>
             {
-                if (!GodotObject.IsInstanceValid(mm) || !Enabled || !MpHost) return true;
+                if (!GodotObject.IsInstanceValid(mm) || !Enabled || CombatOnly || !MpHost) return true;
                 TryDismissTransientModals();
                 NSubmenu? cur = mm.SubmenuStack?.Peek();
                 if (cur is NMultiplayerHostSubmenu) return true;
@@ -2002,7 +2134,7 @@ public sealed class AutoPlay : IDisposable
                 }
                 return NModalContainer.Instance?.OpenModal is NErrorPopup;
             }, 25);
-            if (!advanced || !Enabled || !MpHost || !GodotObject.IsInstanceValid(mm))
+            if (!advanced || !Enabled || CombatOnly || !MpHost || !GodotObject.IsInstanceValid(mm))
             {
                 return false;
             }
@@ -2019,7 +2151,7 @@ public sealed class AutoPlay : IDisposable
         {
             bool stdReady = await WaitUntil(() =>
             {
-                if (!GodotObject.IsInstanceValid(hostSub) || !Enabled || !MpHost) return true;
+                if (!GodotObject.IsInstanceValid(hostSub) || !Enabled || CombatOnly || !MpHost) return true;
                 TryDismissTransientModals();
                 if (hostSub._loadingOverlay != null && GodotObject.IsInstanceValid(hostSub._loadingOverlay) && hostSub._loadingOverlay.Visible)
                 {
@@ -2027,7 +2159,7 @@ public sealed class AutoPlay : IDisposable
                 }
                 return IsButtonClickable(hostSub._standardButton);
             }, 12);
-            if (!stdReady || !Enabled || !MpHost || !GodotObject.IsInstanceValid(hostSub) || !IsButtonClickable(hostSub._standardButton))
+            if (!stdReady || !Enabled || CombatOnly || !MpHost || !GodotObject.IsInstanceValid(hostSub) || !IsButtonClickable(hostSub._standardButton))
             {
                 return false;
             }
@@ -2037,7 +2169,7 @@ public sealed class AutoPlay : IDisposable
 
             bool lobbyOpened = await WaitUntil(() =>
             {
-                if (!GodotObject.IsInstanceValid(mm) || !Enabled || !MpHost) return true;
+                if (!GodotObject.IsInstanceValid(mm) || !Enabled || CombatOnly || !MpHost) return true;
                 TryDismissTransientModals();
                 if (NModalContainer.Instance?.OpenModal is NErrorPopup) return true;
                 return mm.SubmenuStack?.Peek() is NCharacterSelectScreen cs
@@ -2045,7 +2177,7 @@ public sealed class AutoPlay : IDisposable
                     && cs.Lobby?.NetService?.Type.IsMultiplayer() == true
                     && cs.Lobby.NetService.IsConnected;
             }, 30);
-            if (!lobbyOpened || !Enabled || !MpHost || !GodotObject.IsInstanceValid(mm))
+            if (!lobbyOpened || !Enabled || CombatOnly || !MpHost || !GodotObject.IsInstanceValid(mm))
             {
                 return false;
             }
@@ -2134,7 +2266,7 @@ public sealed class AutoPlay : IDisposable
             return (charSel != null && GodotObject.IsInstanceValid(charSel) && charSel.Visible)
                 || (standard != null && GodotObject.IsInstanceValid(standard) && standard.Visible);
         }, 15);
-        if (!opened || !Enabled || !AutoRestart || !GodotObject.IsInstanceValid(mm))
+        if (!opened || !Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(mm))
         {
             return false;
         }
@@ -2156,7 +2288,7 @@ public sealed class AutoPlay : IDisposable
                         dreadScreen = FindDreadScreen(mm);
                         return dreadScreen != null && GodotObject.IsInstanceValid(dreadScreen) && dreadScreen.Visible;
                     }, 15);
-                    if (!dreadOpened || !Enabled || !AutoRestart || dreadScreen == null || !GodotObject.IsInstanceValid(dreadScreen))
+                    if (!dreadOpened || !Enabled || CombatOnly || !AutoRestart || dreadScreen == null || !GodotObject.IsInstanceValid(dreadScreen))
                     {
                         return false;
                     }
@@ -2186,9 +2318,9 @@ public sealed class AutoPlay : IDisposable
 
         // Wait for any pending character unlock animation on CharacterSelectScreen to finish.
         await WaitUntil(() =>
-            !Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen)
+            !Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(screen)
             || SaveManager.Instance?.Progress?.PendingCharacterUnlock == ModelId.none, 15);
-        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        if (!Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(screen))
         {
             return false;
         }
@@ -2201,10 +2333,10 @@ public sealed class AutoPlay : IDisposable
         // Dismiss NAscensionSingleplayerFtue if it appeared after an unlock.
         if (NModalContainer.Instance?.OpenModal is NFtue)
         {
-            await WaitUntil(() => !Enabled || !AutoRestart || NModalContainer.Instance?.OpenModal is not NFtue || Assist.TryDismissFtueModal(), 5);
+            await WaitUntil(() => !Enabled || CombatOnly || !AutoRestart || NModalContainer.Instance?.OpenModal is not NFtue || Assist.TryDismissFtueModal(), 5);
             await Assist.Frames(4);
         }
-        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        if (!Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(screen))
         {
             return false;
         }
@@ -2237,7 +2369,7 @@ public sealed class AutoPlay : IDisposable
             }
         }
         await Assist.Frames(5);
-        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        if (!Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(screen))
         {
             return false;
         }
@@ -2245,7 +2377,7 @@ public sealed class AutoPlay : IDisposable
         if (confirm != null && GodotObject.IsInstanceValid(confirm)
             && await WaitUntil(() => !GodotObject.IsInstanceValid(confirm) || (confirm.IsEnabled && confirm.IsVisibleInTree()), 10))
         {
-            if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(confirm) || !confirm.IsEnabled)
+            if (!Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(confirm) || !confirm.IsEnabled)
             {
                 return false;
             }
@@ -2335,8 +2467,8 @@ public sealed class AutoPlay : IDisposable
             ?? Assist.FindAll<NDreadDisclaimerConfirmButton>(disc).FirstOrDefault(GodotObject.IsInstanceValid);
         if (okBtn != null && GodotObject.IsInstanceValid(okBtn))
         {
-            await WaitUntil(() => !Enabled || !AutoRestart || !GodotObject.IsInstanceValid(disc) || !GodotObject.IsInstanceValid(okBtn) || okBtn.IsEnabled, 5);
-            if (!Enabled || !AutoRestart)
+            await WaitUntil(() => !Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(disc) || !GodotObject.IsInstanceValid(okBtn) || okBtn.IsEnabled, 5);
+            if (!Enabled || CombatOnly || !AutoRestart)
             {
                 return false;
             }
@@ -2356,9 +2488,9 @@ public sealed class AutoPlay : IDisposable
     {
         // Wait for any pending character unlock animation to finish.
         await WaitUntil(() =>
-            !Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen)
+            !Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(screen)
             || SaveManager.Instance?.Progress?.PendingCharacterUnlock == ModelId.none, 15);
-        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        if (!Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(screen))
         {
             return false;
         }
@@ -2370,25 +2502,25 @@ public sealed class AutoPlay : IDisposable
         }
 
         await DismissDreadDisclaimerIfPresentAsync(screen);
-        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        if (!Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(screen))
         {
             return false;
         }
         if (NModalContainer.Instance?.OpenModal is NFtue)
         {
-            await WaitUntil(() => !Enabled || !AutoRestart || NModalContainer.Instance?.OpenModal is not NFtue || Assist.TryDismissFtueModal(), 5);
+            await WaitUntil(() => !Enabled || CombatOnly || !AutoRestart || NModalContainer.Instance?.OpenModal is not NFtue || Assist.TryDismissFtueModal(), 5);
             await Assist.Frames(4);
         }
-        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        if (!Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(screen))
         {
             return false;
         }
 
         // Wait for any Dread win-streak / chain-break animation to complete (which disables buttons while running).
         await WaitUntil(() =>
-            !Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen)
+            !Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(screen)
             || (!screen._doingChainAnimation && screen._lobby != null), 15);
-        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        if (!Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(screen))
         {
             return false;
         }
@@ -2400,7 +2532,7 @@ public sealed class AutoPlay : IDisposable
 
         // Dismiss a delayed disclaimer if it appeared while waiting.
         await DismissDreadDisclaimerIfPresentAsync(screen);
-        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        if (!Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(screen))
         {
             return false;
         }
@@ -2482,7 +2614,7 @@ public sealed class AutoPlay : IDisposable
         }
 
         await Assist.Frames(6);
-        if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(screen))
+        if (!Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(screen))
         {
             return false;
         }
@@ -2496,7 +2628,7 @@ public sealed class AutoPlay : IDisposable
                 return !screen._doingChainAnimation && confirm.IsEnabled && confirm.IsVisibleInTree();
             }, 15))
         {
-            if (!Enabled || !AutoRestart || !GodotObject.IsInstanceValid(confirm) || !confirm.IsEnabled)
+            if (!Enabled || CombatOnly || !AutoRestart || !GodotObject.IsInstanceValid(confirm) || !confirm.IsEnabled)
             {
                 return false;
             }

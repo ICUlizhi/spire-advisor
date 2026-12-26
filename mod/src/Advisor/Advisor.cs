@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Diagnostics;
 using System.IO;
 using System.Text.Json.Nodes;
@@ -8,7 +9,10 @@ using System.Threading.Tasks;
 using System.Text.RegularExpressions;
 using Godot;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Saves;
+using MegaCrit.Sts2.Core.Saves.Managers;
 using SpireAdvisor.Decisions;
 using SpireAdvisor.Game;
 using SpireAdvisor.Learning;
@@ -91,6 +95,11 @@ public sealed class AdvisorLoop : IDisposable
     private readonly string _session = Guid.NewGuid().ToString("N").Substring(0, 8);
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private double _nextScan;
+    private AbstractRoom? _slReplayRoom;
+    private readonly List<int> _slReplayActions = new List<int>();
+    private bool _slReplayComplete = true;
+    private bool _slSkipResolvedAction;
+    private GameMode _lastUnsupportedSlMode = GameMode.None;
 
     // ---- the decision point on screen ----
     private ulong _lastHash;
@@ -148,6 +157,99 @@ public sealed class AdvisorLoop : IDisposable
     public ulong DecisionHash => _lastHash;
 
     public void RequestImmediateScan() => _nextScan = 0;
+
+    public void RequestStatusRefresh() => Render();
+
+    public long PostSlSearch(Decision decision, int topRow)
+    {
+        RunState? slRunState = RunManager.Instance?.DebugOnlyGetState();
+        if (slRunState != null && slRunState.Players.Count != 1)
+        {
+            return -1;
+        }
+        GameMode runMode = CurrentRunGameModeEnum();
+        if (runMode != GameMode.Standard && runMode != GameMode.Dread)
+        {
+            if (_lastUnsupportedSlMode != runMode)
+            {
+                _lastUnsupportedSlMode = runMode;
+                Log.Warn($"legacy external SL unsupported for game mode {runMode}; skipping search immediately");
+            }
+            return -1;
+        }
+        if (!_slReplayComplete)
+        {
+            Log.Warn("external SL replay history incomplete; using NoSL");
+            return -1;
+        }
+        string? saveJson = ReadCurrentRunSaveJson();
+        if (string.IsNullOrWhiteSpace(saveJson))
+        {
+            return -1;
+        }
+        List<int> rows = new List<int> { topRow };
+        if (AskReply?["actions"] is JsonArray actions)
+        {
+            foreach (JsonNode? node in actions)
+            {
+                if (node?["row"] is JsonValue value && value.TryGetValue(out int row)
+                    && row >= 0 && row < decision.Actions.Count && !rows.Contains(row))
+                {
+                    rows.Add(row);
+                    if (rows.Count >= Math.Clamp(_cfg.AutoplaySlBranchCount, 2, 3))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        Request req = new Request { Serial = ++_controlSerial };
+        req.Header["op"] = "sl_search";
+        req.Header["id"] = req.Serial;
+        req.Header["game"] = _session + "-" + _scanner.Episode;
+        req.Header["snapshot_id"] = req.Serial;
+        req.Header["save_json"] = saveJson;
+        req.Header["replay_actions"] = new JsonArray(_slReplayActions.Select(x => (JsonNode)x).ToArray());
+        req.Header["expected_obs_hash"] = _lastHash.ToString();
+        req.Header["expected_kind"] = (int)decision.Kind;
+        req.Header["expected_n_actions"] = decision.Actions.Count;
+        req.Header["candidate_rows"] = new JsonArray(rows.Select(x => (JsonNode)x).ToArray());
+        req.Header["max_steps"] = Math.Clamp(_cfg.AutoplaySlMaxSteps, 1, 32);
+        req.Header["reset_flags"] = _frames.CurrentResetFlags;
+        string gameMode = CurrentRunGameMode();
+        if (!string.IsNullOrEmpty(gameMode))
+        {
+            req.Header["game_mode"] = gameMode;
+        }
+        string character = CurrentRunCharacterId();
+        if (!string.IsNullOrEmpty(character))
+        {
+            req.Header["character"] = character;
+        }
+        _client.PostControl(req);
+        return req.Serial;
+    }
+
+    private string? ReadCurrentRunSaveJson()
+    {
+        try
+        {
+            string profilePath = SaveManager.Instance.GetProfileScopedPath(
+                UserDataPathProvider.SavesDir + "/current_run.save").Replace('\\', '/');
+            string fullPath = Path.IsPathRooted(profilePath) ? profilePath : ProjectSettings.GlobalizePath(profilePath);
+            if (!File.Exists(fullPath))
+            {
+                Log.Warn("external SL room save not found: " + fullPath);
+                return null;
+            }
+            return File.ReadAllText(fullPath);
+        }
+        catch (Exception e)
+        {
+            Log.Warn("external SL save read failed: " + e.Message);
+            return null;
+        }
+    }
 
     public AdvisorLoop(Config cfg, string configPath, FrameSource frames, Node root, ManagedServer? server = null)
     {
@@ -435,6 +537,15 @@ public sealed class AdvisorLoop : IDisposable
                     _lastMarked = -1;
                 }
             }
+            else if (_autoPlay.SlSolverOwnsCombat)
+            {
+                if (_lastMarked != -2)
+                {
+                    _marks.Clear();
+                    _ranked.Clear();
+                    _lastMarked = -2;
+                }
+            }
             else
             {
                 RefreshMarks(now);
@@ -458,7 +569,13 @@ public sealed class AdvisorLoop : IDisposable
                 UpdateMismatchWarning();
                 ConnectionStatus(null);
             }
-            _autoPlay.Tick(this, now, paused: _settings.Visible || mismatchPaused || _modelSwitching);
+            bool slMode = _autoPlay.SlEnabled;
+            _autoPlay.Tick(this, now, paused: _settings.Visible || _modelSwitching || (mismatchPaused && !slMode));
+            if (_autoPlay.SlSolverOwnsCombat && now - _lastSolverHudRefreshMs >= 250)
+            {
+                _lastSolverHudRefreshMs = now;
+                Render();
+            }
             if (didStep)
             {
                 _lastError = "";
@@ -805,6 +922,12 @@ public sealed class AdvisorLoop : IDisposable
             {
                 return;
             }
+            string op = (string?)reply["op"] ?? "";
+            if (op == "sl_search")
+            {
+                _autoPlay.OnSlSearchReply(cserial, reply);
+                continue;
+            }
             if (reply["ok"]?.GetValue<bool>() != true)
             {
                 string err = (string?)reply["error"] ?? "unknown error";
@@ -823,7 +946,6 @@ public sealed class AdvisorLoop : IDisposable
                 ConnectionStatus(null);
                 continue;
             }
-            string op = (string?)reply["op"] ?? "";
             ApplyModelMetaFromReply(reply, isFullHello: op == "select_model");
             if (op == "select_model" || cserial == _pendingSelectSerial)
             {
@@ -1149,6 +1271,10 @@ public sealed class AdvisorLoop : IDisposable
         _latestStepReview = null;
         _runKeyDivergences.Clear();
         _reviewEpisode = -1;
+        _slReplayRoom = null;
+        _slReplayActions.Clear();
+        _slReplayComplete = true;
+        _lastUnsupportedSlMode = GameMode.None;
         _runReviewedSteps = 0;
         _runTopMatches = 0;
         _runBookLines = 0;
@@ -1239,7 +1365,7 @@ public sealed class AdvisorLoop : IDisposable
         _encodeMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
         ulong hash = FrameSource.ContentHash(frame);
         AskDecision = r.State == ScanState.Ask ? d : null;
-        if (hash == _lastHash)
+        if (hash == _lastHash && !(_autoPlay.SlEnabled && !_autoPlay.SlSolverOwnsCombat && _reply == null && r.State == ScanState.Ask))
         {
             if (_askedOpen && _shownState == ScanState.Ask && !_shownMapPeek && InputLog.Events.Count > 0)
             {
@@ -1288,6 +1414,13 @@ public sealed class AdvisorLoop : IDisposable
         }
         _contextLine = ContextLine(d, r);
         _reply = null;
+        if (_autoPlay.SlSolverOwnsCombat && d.Kind is DecisionKind.Combat or DecisionKind.CardSelect)
+        {
+            _explainCompareRow = -1;
+            _explainPending = false;
+            RenderSolverOwnedHud();
+            return;
+        }
         _explainCompareRow = -1;
         _explainPending = false;
         Request req = new Request { Serial = ++_serial, Frame = frame };
@@ -1356,10 +1489,59 @@ public sealed class AdvisorLoop : IDisposable
         _ = nowMs;
     }
 
+    private void TrackSlReplayRoom(ScanResult now)
+    {
+        if (_autoPlay.SlEnabled)
+        {
+            return;
+        }
+        AbstractRoom? room = RunManager.Instance?.DebugOnlyGetState()?.CurrentRoom;
+        if (!ReferenceEquals(room, _slReplayRoom))
+        {
+            _slReplayRoom = room;
+            _slReplayActions.Clear();
+            _slReplayComplete = true;
+            _slSkipResolvedAction = _askedOpen;
+        }
+    }
+
+    private void TrackSlReplayAction(int action)
+    {
+        if (_autoPlay.SlEnabled)
+        {
+            return;
+        }
+        if (_slSkipResolvedAction)
+        {
+            _slSkipResolvedAction = false;
+            return;
+        }
+        if (action < 0)
+        {
+            if (InputLog.Events.Count > 0)
+            {
+                _slReplayComplete = false;
+                Log.Warn("external SL could not resolve a recorded input; replay disabled for this room");
+            }
+            return;
+        }
+        _slReplayActions.Add(action);
+    }
+
     private void ResolvePrevious(ScanResult now)
     {
+        TrackSlReplayRoom(now);
         if (!_askedOpen)
         {
+            if (now.State == ScanState.Auto)
+            {
+                int autoAction = InputLog.Match(now.Decision.Actions, InputLog.Events);
+                if (autoAction < 0 && now.Decision.Actions.Count == 1)
+                {
+                    autoAction = now.AutoIndex;
+                }
+                TrackSlReplayAction(autoAction);
+            }
             InputLog.Events.Clear();
             return;
         }
@@ -1373,6 +1555,7 @@ public sealed class AdvisorLoop : IDisposable
         int action = _askedKind == DecisionKind.CardSelect && _askedSelection != null
             ? SelectionStep(now)
             : InputLog.Match(_asked, InputLog.Events);
+        TrackSlReplayAction(action);
         InputLog.Events.Clear();
         _prevAction = action;
         _prevStepId = action >= 0 ? resolvedStep : -1;
@@ -1963,11 +2146,15 @@ public sealed class AdvisorLoop : IDisposable
             ? ""
             : _autoPlayMismatchPaused
                 ? (Labels.Chinese ? " · 自动暂停(不匹配)" : " · AUTO PAUSED")
-                : _autoPlay.MpHost
-                    ? (Labels.Chinese ? " · 联机建房托管" : " · MP HOST BOT")
-                    : _autoPlay.MpSparring
-                        ? (Labels.Chinese ? " · 联机陪练(接邀请)" : " · MP SPARRING")
-                        : (Labels.Chinese ? " · 自动运行" : " · AUTO");
+                : _autoPlay.SlEnabled
+                    ? (CombatSolverBridge.Available ? (Labels.Chinese ? " · 战斗求解器" : " · COMBAT SOLVER") : (Labels.Chinese ? " · 局外 SL" : " · EXTERNAL SL"))
+                    : _autoPlay.CombatOnly
+                    ? (Labels.Chinese ? " · 仅战斗自动" : " · COMBAT AUTO")
+                    : _autoPlay.MpHost
+                        ? (Labels.Chinese ? " · 联机建房托管" : " · MP HOST BOT")
+                        : _autoPlay.MpSparring
+                            ? (Labels.Chinese ? " · 联机陪练(接邀请)" : " · MP SPARRING")
+                            : (Labels.Chinese ? " · 自动运行" : " · AUTO");
         string proto = _client.Connected ? CurrentProtocolTag() : "";
         string portNote = _server != null && _cfg.AutoManageServer && _server.EffectivePort != _cfg.ServerPort
             ? $" · :{_server.EffectivePort}"
@@ -1982,17 +2169,49 @@ public sealed class AdvisorLoop : IDisposable
         {
             string txt = _autoPlayMismatchPaused
                 ? (Labels.Chinese ? "自动暂停(不匹配)" : "AUTO PAUSED")
-                : _autoPlay.MpHost
-                    ? (Labels.Chinese ? "联机建房托管" : "MP HOST BOT")
-                    : _autoPlay.MpSparring
-                        ? (Labels.Chinese ? "联机陪练(接邀请)" : "MP SPARRING")
-                        : (Labels.Chinese ? "自动运行" : "AUTO");
+                : _autoPlay.SlEnabled
+                    ? (CombatSolverBridge.Available ? (Labels.Chinese ? "战斗求解器" : "COMBAT SOLVER") : (Labels.Chinese ? "局外 SL" : "EXTERNAL SL"))
+                    : _autoPlay.CombatOnly
+                    ? (Labels.Chinese ? "仅战斗自动" : "COMBAT AUTO")
+                    : _autoPlay.MpHost
+                        ? (Labels.Chinese ? "联机建房托管" : "MP HOST BOT")
+                        : _autoPlay.MpSparring
+                            ? (Labels.Chinese ? "联机陪练(接邀请)" : "MP SPARRING")
+                            : (Labels.Chinese ? "自动运行" : "AUTO");
             _hud.SetModel(txt + portNote, txt + portNote);
         }
         else
         {
             _hud.SetModel("", "");
         }
+    }
+
+    private void RenderSolverOwnedHud()
+    {
+        bool zh = Labels.Chinese;
+        CombatSolverBridge.SolverView view = CombatSolverBridge.CaptureView();
+        _marks.Clear();
+        _ranked.Clear();
+        _lastMarked = -2;
+
+        _hud.SetModel(zh ? "Combat Solver · 战斗路线求解器" : "Combat Solver · Route Solver",
+            zh ? "当前战斗由 Combat Solver 原生求解器接管，状态、计划与配置与求解器面板一致。" : "Combat Solver native engine is driving this combat; HUD mirrors solver status, plan and config.");
+        _hud.SetWarning(null);
+        _hud.SetStatus(CombatSolverBridge.DescribeStatus(view));
+        string detail = string.IsNullOrWhiteSpace(view.OverlayDetail) ? _contextLine : view.OverlayDetail.Trim();
+        _hud.SetContext(detail + "\n" + CombatSolverBridge.DescribeConfigLine(view));
+        _hud.SetMetrics(null, null, null, null, null);
+
+        List<HudRow> rows = new List<HudRow>();
+        int maxRows = Math.Max(1, Math.Min(_cfg.TopN, 10));
+        for (int i = 0; i < view.PlannedActions.Count && i < maxRows; i++)
+        {
+            rows.Add(new HudRow { Text = view.PlannedActions[i], Plain = true, Best = i == 0 });
+        }
+        string footer = zh
+            ? "求解器计划动作（瓦皮血量已计入经济目标）"
+            : "Solver planned actions (Wuppy HP included in objective)";
+        _hud.SetRows(rows, Array.Empty<HudRow>(), "", footer);
     }
 
     private void Render()
@@ -2002,6 +2221,11 @@ public sealed class AdvisorLoop : IDisposable
         RenderLearning();
         if (_shownState is ScanState.NoRun or ScanState.Multiplayer)
         {
+            return;
+        }
+        if (_autoPlay.SlSolverOwnsCombat)
+        {
+            RenderSolverOwnedHud();
             return;
         }
         string kind = Labels.Kind(_shownKind);
@@ -2327,6 +2551,7 @@ public sealed class AdvisorLoop : IDisposable
     private long _lastMarked = -1;
     private readonly List<(int row, double prob)> _ranked = new List<(int, double)>();
     private double _nextResolve;
+    private double _lastSolverHudRefreshMs;
 
     private void RefreshMarks(double now)
     {

@@ -179,7 +179,9 @@ def project_multiseat_to_solo(frame: Frame, *, vocab: Any | None = None) -> Fram
     return project_multiseat_for_infer(frame, vocab=vocab).frame
 
 
-def project_multiseat_for_infer(frame: Frame, *, vocab: Any | None = None) -> SoloProjection:
+def project_multiseat_for_infer(
+    frame: Frame, *, vocab: Any | None = None, allowed_orig_actions: set[int] | None = None,
+) -> SoloProjection:
     """Project a multi-seat OBS Frame into a pure solo-distribution Frame plus action index map.
 
     Teammate ally creatures are excluded from ``CREATURES`` (solo-trained SpireNet weights suffer
@@ -343,6 +345,8 @@ def project_multiseat_for_infer(frame: Frame, *, vocab: Any | None = None) -> So
                 if 0 <= ts < n_orig_seats and ts not in seen_seats and len(kept_seat_orig) < 4:
                     seen_seats.add(ts)
                     kept_seat_orig.append(ts)
+    if allowed_orig_actions is not None:
+        kept_orig_acts = [index for index in kept_orig_acts if index in allowed_orig_actions]
     seat_map: dict[int, int] = {old_s: new_s for new_s, old_s in enumerate(kept_seat_orig)}
 
     # 2. CREATURES: keep acting player, acting player's pets (e.g. Osty), and all enemies.

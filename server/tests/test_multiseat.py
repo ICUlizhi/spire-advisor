@@ -1143,6 +1143,11 @@ class TestMultiseatProjection(unittest.TestCase):
         self.assertEqual(frame_problems(p_rest.frame), [])
         self.assertEqual(p_rest.proj_to_orig, (0, 1))
         self.assertEqual(p_rest.ally_only_orig, (2, 3))
+        from rollout.policy import project_for_seat
+
+        p_seat = project_for_seat(f_rest, 1, self.vocab)
+        self.assertEqual(p_seat.proj_to_orig, (0, 1))
+        self.assertEqual(p_seat.ally_only_orig, (2, 3))
 
         # 2) CARD_SELECT with LINK_ROW transitive closure
         g2 = np.zeros(int(S.GLOBAL_LEN), dtype=np.int32)
@@ -1189,6 +1194,16 @@ class TestMultiseatProjection(unittest.TestCase):
         self.assertEqual(len(out_c2), 2)
         self.assertEqual(int(out_c2[0, int(S.CardCol.LINK_ROW)]), 1)
         self.assertEqual(int(out_c2[1, int(S.CardCol.UPGRADE_LEVEL)]), 1)
+
+
+class TestMultiplayerSaveSafety(unittest.TestCase):
+    def test_auto_host_resumes_save_instead_of_abandoning(self):
+        source = (_REPO_DIR / "mod/src/Game/AutoPlay.cs").read_text(encoding="utf-8")
+        start = source.index("private async Task<bool> LaunchMultiplayerHostOnMenuAsync")
+        end = source.index("private async Task<bool> LaunchSoloRunOnMenuAsync", start)
+        host = source[start:end]
+        self.assertIn("mpSub._loadButton!.ForceClick()", host)
+        self.assertNotIn("mpSub._abandonButton!.ForceClick()", host)
 
 
 if __name__ == "__main__":

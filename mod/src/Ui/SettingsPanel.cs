@@ -287,6 +287,84 @@ public sealed class SettingsPanel : IDisposable
             v => { _setAutoplayEnabled(v); Changed?.Invoke(); },
             expand: false);
 
+        Button autoplayModeBtn = MakeButton(toggleFlow, "", 12, new Color(accent, 0.12f), new Color(accent, 0.55f), accent);
+        VBoxContainer autoplayModeBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
+        autoplayModeBox.AddThemeConstantOverride("separation", (int)(4 * _scale));
+        body.AddChild(autoplayModeBox);
+        HFlowContainer autoplayModeChoices = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        autoplayModeChoices.AddThemeConstantOverride("h_separation", (int)(8 * _scale));
+        autoplayModeChoices.AddThemeConstantOverride("v_separation", (int)(4 * _scale));
+        autoplayModeBox.AddChild(autoplayModeChoices);
+        MakeLabel(autoplayModeChoices, zh ? "决策模式:" : "Decision Mode:", 12, Hud.Muted);
+        AddChoicePill(autoplayModeChoices, zh ? "全自动" : "Full Auto",
+            () => Config.NormalizeAutoplayDecisionMode(_cfg.AutoplayDecisionMode) == "FULL",
+            () => { _cfg.AutoplayDecisionMode = "FULL"; NotifyChanged(immediateSave: true); });
+        AddChoicePill(autoplayModeChoices, zh ? "仅战斗自动" : "Combat Only",
+            () => Config.NormalizeAutoplayDecisionMode(_cfg.AutoplayDecisionMode) == "COMBAT",
+            () => { _cfg.AutoplayDecisionMode = "COMBAT"; NotifyChanged(immediateSave: true); });
+        AddChoicePill(autoplayModeChoices, zh ? "战斗求解器 / SL" : "Combat Solver / SL",
+            () => Config.NormalizeAutoplayDecisionMode(_cfg.AutoplayDecisionMode) == "SL",
+            () => { _cfg.AutoplayDecisionMode = "SL"; NotifyChanged(immediateSave: true); });
+        HFlowContainer slOptionsRow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
+        slOptionsRow.AddThemeConstantOverride("h_separation", (int)(8 * _scale));
+        slOptionsRow.AddThemeConstantOverride("v_separation", (int)(4 * _scale));
+        autoplayModeBox.AddChild(slOptionsRow);
+        int[] slNormalOpts = { 10, 20, 30, 60 };
+        int[] slEliteOpts = { 15, 30, 45, 90 };
+        int[] slBossOpts = { 20, 45, 60, 120 };
+        int OptIdx(int[] opts, int val)
+        {
+            int idx = System.Array.IndexOf(opts, val);
+            return idx >= 0 ? idx : opts.Length > 1 ? 1 : 0;
+        }
+        AddCycleSelector(slOptionsRow, zh ? "普通预算:" : "Normal Budget:", slNormalOpts.Length,
+            () => OptIdx(slNormalOpts, _cfg.AutoplaySolverNormalSeconds),
+            idx => { _cfg.AutoplaySolverNormalSeconds = slNormalOpts[idx]; NotifyChanged(immediateSave: true); },
+            idx => slNormalOpts[idx] + "s", compact: true);
+        AddCycleSelector(slOptionsRow, zh ? "精英预算:" : "Elite Budget:", slEliteOpts.Length,
+            () => OptIdx(slEliteOpts, _cfg.AutoplaySolverEliteSeconds),
+            idx => { _cfg.AutoplaySolverEliteSeconds = slEliteOpts[idx]; NotifyChanged(immediateSave: true); },
+            idx => slEliteOpts[idx] + "s", compact: true);
+        AddCycleSelector(slOptionsRow, zh ? "Boss 预算:" : "Boss Budget:", slBossOpts.Length,
+            () => OptIdx(slBossOpts, _cfg.AutoplaySolverBossSeconds),
+            idx => { _cfg.AutoplaySolverBossSeconds = slBossOpts[idx]; NotifyChanged(immediateSave: true); },
+            idx => slBossOpts[idx] + "s", compact: true);
+        AddTogglePill(slOptionsRow, zh ? "暂停时策略兜底" : "Policy fallback on pause",
+            () => _cfg.AutoplaySolverPolicyFallback,
+            v => { _cfg.AutoplaySolverPolicyFallback = v; NotifyChanged(immediateSave: true); }, expand: false);
+        Label solverLiveCfgLabel = MakeLabel(autoplayModeBox, "", 11, Hud.Muted);
+        solverLiveCfgLabel.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+        Label autoplayModeHint = MakeLabel(autoplayModeBox, "", 12, Hud.Muted);
+        autoplayModeHint.AutowrapMode = TextServer.AutowrapMode.WordSmart;
+
+        void SyncAutoplayModeUi()
+        {
+            string mode = Config.NormalizeAutoplayDecisionMode(_cfg.AutoplayDecisionMode);
+            bool hasCombatSolver = SpireAdvisor.Game.CombatSolverBridge.Available;
+            string selected = mode == "SL" ? (zh ? "战斗求解器" : "Combat Solver") : mode == "COMBAT" ? (zh ? "仅战斗自动" : "Combat Only") : (zh ? "全自动" : "Full Auto");
+            autoplayModeBtn.Text = (zh ? "决策模式: " : "Decision Mode: ") + selected + (autoplayModeBox.Visible ? " ▴" : " ▾");
+            autoplayModeBtn.TooltipText = zh ? "展开选择全自动、仅战斗自动或战斗求解器" : "Choose full-auto, combat-only, or combat solver";
+            slOptionsRow.Visible = mode == "SL";
+            solverLiveCfgLabel.Visible = mode == "SL";
+            solverLiveCfgLabel.Text = mode == "SL"
+                ? (zh ? "求解器实时配置 · " : "Live solver config · ") + SpireAdvisor.Game.CombatSolverBridge.DescribeConfigLine(SpireAdvisor.Game.CombatSolverBridge.CaptureView())
+                : "";
+            autoplayModeHint.Text = mode == "SL"
+                ? (hasCombatSolver
+                    ? (zh ? "单人战斗（含恐惧/领域强化）交给 Combat Solver 内核，瓦皮血量已计入跨场经济目标；HUD 计划、状态与配置和求解器界面同源显示。求解器暂停或连续漂移时策略模型当回合兜底、下回合自动重试；多人战斗由策略模型接管；局外由你操作。退出求解器会话自动还原其原配置（仅内存覆盖，不改配置文件）。"
+                          : "Solo combat (incl. Dread domains) runs on Combat Solver with Wuppy HP valued in its persistent economic objective; HUD mirrors solver plan, status and config. Policy AI covers solver pauses/drift for the current turn and retries next turn; multiplayer combat uses the policy AI; non-combat stays with you. Solver settings are memory-overridden during delegation and restored on exit without touching disk.")
+                    : (zh ? "未检测到 Combat Solver：单人和多人战斗均由策略模型接管并在 HUD 显示策略计划，局外由你操作。" : "Combat Solver not detected: policy AI drives solo and multiplayer combat with its own HUD plan; non-combat stays with you."))
+                : mode == "COMBAT"
+                    ? (zh ? "AI 只执行战斗及战斗内选牌；地图、奖励、事件、商店、开局与结算由你操作。" : "AI handles combat and in-combat card selection. You control maps, rewards, events, shops, run start, and game over.")
+                    : (zh ? "AI 执行战斗与局外决策；按 F10 开关时沿用所选模式。" : "AI handles combat and out-of-combat decisions. F10 keeps the selected mode.");
+        }
+        autoplayModeBtn.Pressed += () =>
+        {
+            autoplayModeBox.Visible = !autoplayModeBox.Visible;
+            SyncAutoplayModeUi();
+        };
+        _refreshers.Add(SyncAutoplayModeUi);
+
         AddTogglePill(toggleFlow, zh ? $"画面高亮 ({cfg.HighlightKey})" : $"Highlights ({cfg.HighlightKey})",
             () => _cfg.HighlightEnabled,
             v => { _cfg.HighlightEnabled = v; NotifyChanged(immediateSave: true); },

@@ -224,14 +224,15 @@ public sealed class FrameSource
         return Encoder.Payload.ToArray();
     }
 
-    /// <summary>A content hash of a frame without the words that change between identical states (episode, step, auto steps, host time).</summary>
+    /// <summary>A content hash of a frame without encoder identity, episode, step, auto steps, or host time.</summary>
     public static ulong ContentHash(byte[] frame)
     {
         ulong h = 14695981039346656037UL;
         for (int i = 0; i < frame.Length; i++)
         {
             int word = i >> 2;
-            if (word == Hd.EpisodeId || word == Hd.StepId || word == Hd.AutoSteps || word == Hd.HostUs)
+            if (word == Hd.VocabHash || word == Hd.CatalogHash || word == Hd.EpisodeId
+                || word == Hd.StepId || word == Hd.AutoSteps || word == Hd.HostUs)
             {
                 continue;
             }

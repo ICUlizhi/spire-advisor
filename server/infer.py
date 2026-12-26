@@ -75,7 +75,9 @@ VOCAB_HASH_V01131 = -1205581798  # 0xB824481A
 CATALOG_HASH_V01131 = 1838713250  # 0x6D9889A2
 VOCAB_HASH_V01130 = 1201051404  # 0x4796970C
 CATALOG_HASH_V01130 = 191823033  # 0x0B6EFCB9
-COMPATIBLE_VOCAB_HASHES = frozenset({VOCAB_HASH_V01140, VOCAB_HASH_V01131, VOCAB_HASH_V01130})
+VOCAB_HASH_V01150_APPEND = -730061003  # 0xD47C2735; append-only v0.115 rollout vocabulary, existing ids unchanged
+CATALOG_HASH_V01150_APPEND = 435026937  # 0x19EDFBF9
+COMPATIBLE_VOCAB_HASHES = frozenset({VOCAB_HASH_V01140, VOCAB_HASH_V01131, VOCAB_HASH_V01130, VOCAB_HASH_V01150_APPEND})
 
 DEFAULT_FLOORS_SCALE = 50.0
 WEIGHTS_DOWNLOAD_URL = "https://github.com/YuuLuo/spirenet/releases"
@@ -993,7 +995,9 @@ class LoadedModel:
         mutate_states: bool,
         use_compile: bool,
         compile_backend: str,
-    ) -> tuple[list[int], list[np.ndarray], np.ndarray, np.ndarray | None, list[Sample]]:
+        return_value: bool = False,
+        ban_cards: Sequence[np.ndarray | None] | None = None,
+    ) -> tuple[Any, ...]:
         for idx, fr in enumerate(sub_frames):
             if not fr.is_obs:
                 raise ValueError(f"frame[{idx}]: expected OBS frame (msg_type=1), got msg_type={fr.msg_type}")
@@ -1003,6 +1007,10 @@ class LoadedModel:
                 raise ValueError(f"frame[{idx}]: OBS frame has n_actions={fr.n_actions}, expected > 0")
 
         enc = self.tok.encode_batch(sub_frames, sort=False)
+        if ban_cards is not None:
+            for index, packed in enumerate(ban_cards):
+                if packed is not None:
+                    enc.ensure_ban_cards()[index] = packed
         samps = enc.samples()
         if sub_states is not None:
             for j, (fr, st) in enumerate(zip(sub_frames, sub_states)):
@@ -1068,6 +1076,9 @@ class LoadedModel:
             acts.append(act)
             logits_list.append(lg)
 
+        if return_value:
+            values = np.ascontiguousarray(out["value"].detach().float().cpu().numpy().reshape(-1), dtype=np.float32)
+            return acts, logits_list, pwin_np, g_np, samps, values
         return acts, logits_list, pwin_np, g_np, samps
 
     def forward_batch_with_trunk(
@@ -1082,21 +1093,24 @@ class LoadedModel:
         compile_backend: str = "auto",
         chunk_size: int = 256,
         return_samples: bool = False,
-    ) -> (
-        tuple[list[int], list[np.ndarray], np.ndarray, np.ndarray | None]
-        | tuple[list[int], list[np.ndarray], np.ndarray, np.ndarray | None, list[Sample]]
-    ):
-        """Batched ``SpireNet`` inference returning ``(actions, logits, pwin, trunk_g_np)``
-        (plus ``samples`` when ``return_samples=True``)."""
+        return_value: bool = False,
+        ban_cards: Sequence[np.ndarray | None] | None = None,
+    ) -> tuple[Any, ...]:
+        """Batched inference, optionally with encoded samples and the network value in the last positions."""
         if states is not None and len(states) != len(frames):
             raise ValueError(f"states length ({len(states)}) != frames length ({len(frames)})")
+        if ban_cards is not None and len(ban_cards) != len(frames):
+            raise ValueError(f"ban_cards length ({len(ban_cards)}) != frames length ({len(frames)})")
         step = max(1, int(chunk_size))
         if not frames:
             empty_pwin = np.zeros((0,), dtype=np.float32)
             empty_g = np.zeros((0, int(self.net.config.d_model)), dtype=np.float32) if want_g else None
+            result: tuple[Any, ...] = ([], [], empty_pwin, empty_g)
             if return_samples:
-                return [], [], empty_pwin, empty_g, []
-            return [], [], empty_pwin, empty_g
+                result += ([],)
+            if return_value:
+                result += (empty_pwin.copy(),)
+            return result
 
         bf16 = _bf16_autocast_enabled(self.device) if use_bf16 is None else bool(use_bf16)
         acts_all: list[int] = []
@@ -1104,12 +1118,13 @@ class LoadedModel:
         pwin_chunks: list[np.ndarray] = []
         g_chunks: list[np.ndarray] = []
         samps_all: list[Sample] = []
+        value_chunks: list[np.ndarray] = []
 
         for lo in range(0, len(frames), step):
             hi = min(len(frames), lo + step)
             sub_frames = frames[lo:hi]
             sub_states = None if states is None else states[lo:hi]
-            a, lgs, pw, g_np, ss = self._forward_chunk_with_trunk(
+            result = self._forward_chunk_with_trunk(
                 sub_frames,
                 sub_states,
                 want_g=want_g,
@@ -1117,7 +1132,12 @@ class LoadedModel:
                 mutate_states=mutate_states,
                 use_compile=use_compile,
                 compile_backend=compile_backend,
+                return_value=return_value,
+                ban_cards=None if ban_cards is None else ban_cards[lo:hi],
             )
+            a, lgs, pw, g_np, ss = result[:5]
+            if return_value:
+                value_chunks.append(result[5])
             acts_all.extend(a)
             logits_all.extend(lgs)
             pwin_chunks.append(pw)
@@ -1128,9 +1148,12 @@ class LoadedModel:
 
         pwin_all = np.concatenate(pwin_chunks, axis=0)
         g_all = np.concatenate(g_chunks, axis=0) if want_g else None
+        result = (acts_all, logits_all, pwin_all, g_all)
         if return_samples:
-            return acts_all, logits_all, pwin_all, g_all, samps_all
-        return acts_all, logits_all, pwin_all, g_all
+            result += (samps_all,)
+        if return_value:
+            result += (np.concatenate(value_chunks),)
+        return result
 
     def summary(self) -> dict[str, Any]:
         tc = self.tok.config
@@ -2895,4 +2918,7 @@ class AdvisorEngine:
             if "game" not in header:
                 raise ValueError("op 'reset' requires 'game'")
             return self.reset_game(header["game"])
+        if op == "sl_search":
+            from sl_search import search as run_sl_search
+            return run_sl_search(self, header, frame_bytes)
         raise ValueError(f"unknown op {op!r}")

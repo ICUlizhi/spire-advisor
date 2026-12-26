@@ -94,6 +94,7 @@ public sealed class Scanner
     private readonly SpireAdvisor.Advisor.FrameSource _frames;
 
     private CardSelectBuilder? _selection;
+    private SelectionPrompt? _missingSelectionScreen;
     private RunState? _run;
 
     public RunContext? Context { get; private set; }
@@ -346,9 +347,26 @@ public sealed class Scanner
             IReadOnlyCollection<CardModel>? selected = OpenSelection(prompt, top);
             if (selected == null)
             {
-                r.Note = "selection screen opening";
-                return false;
+                bool visibleRoomUi = top is NRewardsScreen
+                    || NMapScreen.Instance is { IsOpen: true, IsTravelEnabled: true }
+                    || (run.CurrentRoom is RestSiteRoom && NRun.Instance?.RestSiteRoom != null);
+                if (!visibleRoomUi)
+                {
+                    r.Note = "selection screen opening";
+                    return false;
+                }
+                if (!ReferenceEquals(_missingSelectionScreen, prompt))
+                {
+                    _missingSelectionScreen = prompt;
+                    Log.Warn($"selection prompt {prompt} has no matching screen (top={top?.GetType().Name ?? "room"}); using visible room UI");
+                }
+                prompt = null;
             }
+        }
+        if (prompt != null)
+        {
+            _missingSelectionScreen = null;
+            IReadOnlyCollection<CardModel> selected = OpenSelection(prompt, top)!;
             if (prompt.Kind == CardSelectKind.ChooseACard && top is NChooseACardSelectionScreen choose)
             {
                 ulong nowTicks = Time.GetTicksMsec();

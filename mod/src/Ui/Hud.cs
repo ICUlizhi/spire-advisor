@@ -14,6 +14,7 @@ public struct HudRow
     public bool AllyOnly;
     public bool Best;
     public bool Pending;
+    public bool Plain;
 }
 
 /// <summary>
@@ -779,15 +780,15 @@ public sealed class Hud : IDisposable
         r.Rank.AddThemeColorOverride("font_color", row.Best ? accent : accentDim);
         r.Text.Text = row.Text;
         r.Text.TooltipText = row.Text;
-        r.Text.AddThemeColorOverride("font_color", (row.Banned || row.Pending) ? Muted : row.Best ? accent : Cream);
+        r.Text.AddThemeColorOverride("font_color", row.Plain ? Cream : (row.Banned || row.Pending) ? Muted : row.Best ? accent : Cream);
         r.Style.BgColor = row.Best ? new Color(accent, 0.13f) : new Color(0, 0, 0, 0);
-        float w = row.Pending ? 0f : (float)Math.Clamp(row.Prob, 0, 1) * BarWidth * _scale;
-        r.Fill.Size = new Vector2(Math.Max(w, (!row.Pending && row.Prob > 0) ? 2 * _scale : 0), 10 * _scale);
+        float w = (row.Pending || row.Plain) ? 0f : (float)Math.Clamp(row.Prob, 0, 1) * BarWidth * _scale;
+        r.Fill.Size = new Vector2(Math.Max(w, (!row.Pending && !row.Plain && row.Prob > 0) ? 2 * _scale : 0), 10 * _scale);
         r.Fill.Color = row.Best ? (Entry.IsBetaVersion ? BarBestBeta : BarBest) : BarFill;
-        r.Pct.Text = row.Pending ? "…" : row.Banned ? "—" : (row.Prob * 100).ToString(row.Prob >= 0.995 ? "0" : row.Prob >= 0.1 ? "0.0" : "0.00") + "%";
+        r.Pct.Text = row.Plain ? "" : row.Pending ? "…" : row.Banned ? "—" : (row.Prob * 100).ToString(row.Prob >= 0.995 ? "0" : row.Prob >= 0.1 ? "0.0" : "0.00") + "%";
         r.Pct.AddThemeColorOverride("font_color", row.Pending ? Muted : row.Best ? accent : Cream);
-        r.Delta.Visible = Detailed;
-        r.Delta.Text = row.Pending ? "…" : row.Banned ? "ban" : "Δ" + row.DeltaLogit.ToString("0.00");
+        r.Delta.Visible = Detailed && !row.Plain;
+        r.Delta.Text = row.Plain ? "" : row.Pending ? "…" : row.Banned ? "ban" : "Δ" + row.DeltaLogit.ToString("0.00");
     }
 
     public void ClearRows()

@@ -94,6 +94,14 @@ public sealed class Config
 
     // ---- Watchable Auto-Play (ALL OFF by default; press F10 in-game to toggle) ----
     [JsonPropertyName("autoplay_enabled")] public bool AutoplayEnabled { get; set; } = false;
+    [JsonPropertyName("autoplay_decision_mode")] public string AutoplayDecisionMode { get; set; } = "FULL";
+    [JsonPropertyName("autoplay_sl_branch_count")] public int AutoplaySlBranchCount { get; set; } = 3;
+    [JsonPropertyName("autoplay_sl_max_steps")] public int AutoplaySlMaxSteps { get; set; } = 8;
+    [JsonPropertyName("autoplay_solver_normal_seconds")] public int AutoplaySolverNormalSeconds { get; set; } = 20;
+    [JsonPropertyName("autoplay_solver_elite_seconds")] public int AutoplaySolverEliteSeconds { get; set; } = 30;
+    [JsonPropertyName("autoplay_solver_boss_seconds")] public int AutoplaySolverBossSeconds { get; set; } = 45;
+    [JsonPropertyName("autoplay_solver_dop")] public int AutoplaySolverDop { get; set; } = 0;
+    [JsonPropertyName("autoplay_solver_policy_fallback")] public bool AutoplaySolverPolicyFallback { get; set; } = true;
     [JsonPropertyName("autoplay_auto_restart")] public bool AutoplayAutoRestart { get; set; } = false;
     [JsonPropertyName("autoplay_game_mode")] public string AutoplayGameMode { get; set; } = "AUTO";
     [JsonPropertyName("autoplay_mp_sparring")] public bool AutoplayMpSparring { get; set; } = false;
@@ -159,6 +167,16 @@ public sealed class Config
             "STANDARD" => "STANDARD",
             "DREAD" => "DREAD",
             _ => "AUTO",
+        };
+    }
+
+    public static string NormalizeAutoplayDecisionMode(string? mode)
+    {
+        return mode?.Trim().ToUpperInvariant() switch
+        {
+            "COMBAT" => "COMBAT",
+            "SL" => "SL",
+            _ => "FULL",
         };
     }
 
@@ -255,6 +273,13 @@ public sealed class Config
         }
         HighlightTopK = Math.Clamp(HighlightTopK, 0, 16);
         AutoplayGameMode = NormalizeAutoplayGameMode(AutoplayGameMode);
+        AutoplayDecisionMode = NormalizeAutoplayDecisionMode(AutoplayDecisionMode);
+        AutoplaySlBranchCount = Math.Clamp(AutoplaySlBranchCount, 2, 3);
+        AutoplaySlMaxSteps = Math.Clamp(AutoplaySlMaxSteps, 1, 32);
+        AutoplaySolverNormalSeconds = Math.Clamp(AutoplaySolverNormalSeconds, 5, 600);
+        AutoplaySolverEliteSeconds = Math.Clamp(AutoplaySolverEliteSeconds, 5, 600);
+        AutoplaySolverBossSeconds = Math.Clamp(AutoplaySolverBossSeconds, 5, 600);
+        AutoplaySolverDop = Math.Clamp(AutoplaySolverDop, 0, 16);
         AutoplayCharacter = string.IsNullOrWhiteSpace(AutoplayCharacter) ? "AUTO" : AutoplayCharacter.Trim().ToUpperInvariant();
         AutoplayAscension = Math.Clamp(AutoplayAscension, -1, 10);
         ScanIntervalMs = Math.Clamp(ScanIntervalMs, 30, 2000);
@@ -306,6 +331,14 @@ public sealed class Config
         KimiThinkingMode = d.KimiThinkingMode;
         AutoplayAutoRestart = d.AutoplayAutoRestart;
         AutoplayGameMode = d.AutoplayGameMode;
+        AutoplayDecisionMode = d.AutoplayDecisionMode;
+        AutoplaySlBranchCount = d.AutoplaySlBranchCount;
+        AutoplaySlMaxSteps = d.AutoplaySlMaxSteps;
+        AutoplaySolverNormalSeconds = d.AutoplaySolverNormalSeconds;
+        AutoplaySolverEliteSeconds = d.AutoplaySolverEliteSeconds;
+        AutoplaySolverBossSeconds = d.AutoplaySolverBossSeconds;
+        AutoplaySolverDop = d.AutoplaySolverDop;
+        AutoplaySolverPolicyFallback = d.AutoplaySolverPolicyFallback;
         AutoplayMpSparring = d.AutoplayMpSparring;
         AutoplayMpHost = d.AutoplayMpHost;
         AutoplayCharacter = d.AutoplayCharacter;
