@@ -34,6 +34,7 @@ public sealed class AdvisorClient : IDisposable
     private readonly CancellationTokenSource _disposeCts = new CancellationTokenSource();
     private TcpClient? _activeTcp;
     private Request? _pending;
+    private bool _inferBusy;
     private JsonObject? _reply;
     private long _replySerial;
     private Request? _pendingExplain;
@@ -45,6 +46,11 @@ public sealed class AdvisorClient : IDisposable
     private int _connectGeneration;
     private volatile bool _stop;
     private int _disposed;
+
+    public bool InferBusyOrPending
+    {
+        get { lock (_lock) { return _inferBusy || _pending != null; } }
+    }
 
     public volatile bool Connected;
     public int Port => Volatile.Read(ref _port);
@@ -253,7 +259,22 @@ public sealed class AdvisorClient : IDisposable
                             _wake.WaitOne(250);
                             continue;
                         }
-                        JsonObject reply = Exchange(s, r.Header, r.Frame);
+                        JsonObject reply;
+                        if (kind == 0)
+                        {
+                            lock (_lock) { _inferBusy = true; }
+                        }
+                        try
+                        {
+                            reply = Exchange(s, r.Header, r.Frame);
+                        }
+                        finally
+                        {
+                            if (kind == 0)
+                            {
+                                lock (_lock) { _inferBusy = false; }
+                            }
+                        }
                         lock (_lock)
                         {
                             if (kind == 1)

@@ -103,6 +103,9 @@ public sealed class AdvisorLoop : IDisposable
 
     // ---- the decision point on screen ----
     private ulong _lastHash;
+    private Request? _lastInferReq;
+    private long _lastInferPostTicks;
+    private double _modelSwitchStartedMs;
     private int _lastEpisode = -1;
     private int _step;
     private int _autoSteps;
@@ -514,6 +517,12 @@ public sealed class AdvisorLoop : IDisposable
             double now = _clock.Elapsed.TotalMilliseconds;
             Keys();
             CheckReconnect();
+            if (_modelSwitching && _modelSwitchStartedMs > 0 && now - _modelSwitchStartedMs > 60000)
+            {
+                _modelSwitching = false;
+                _lastHash = 0;
+                Log.Warn("model switch timed out after 60s; resuming inference requests");
+            }
             PollControlReplies();
             PollReply();
             PollExplainReply();
@@ -752,6 +761,7 @@ public sealed class AdvisorLoop : IDisposable
             return;
         }
         _modelSwitching = true;
+        _modelSwitchStartedMs = _clock.Elapsed.TotalMilliseconds;
         Request req = new Request { Serial = ++_controlSerial };
         _pendingSelectSerial = req.Serial;
         req.Header["op"] = "select_model";
@@ -1364,8 +1374,25 @@ public sealed class AdvisorLoop : IDisposable
         byte[] frame = _frames.Encode(d, episode, encodedStep, _autoSteps);
         _encodeMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
         ulong hash = FrameSource.ContentHash(frame);
+        bool autoUxGuardOff = _autoPlay.Enabled;
+        if (autoUxGuardOff) hash ^= 0x517CC1B727220A95UL;
         AskDecision = r.State == ScanState.Ask ? d : null;
-        if (hash == _lastHash && !(_autoPlay.SolverSessionMode && !_autoPlay.SlSolverOwnsCombat && _reply == null && r.State == ScanState.Ask))
+        double sinceInferPostMs = _lastInferPostTicks == 0 ? 0.0 : (Stopwatch.GetTimestamp() - _lastInferPostTicks) * 1000.0 / Stopwatch.Frequency;
+        bool inferRequestStuck = r.State == ScanState.Ask
+            && _reply == null
+            && !_modelSwitching
+            && _lastInferReq != null
+            && _lastInferPostTicks != 0
+            && sinceInferPostMs > 4000.0
+            && (_client.Connected ? !_client.InferBusyOrPending : false);
+        if (inferRequestStuck)
+        {
+            Request stuckReq = _lastInferReq!;
+            _lastInferPostTicks = Stopwatch.GetTimestamp();
+            _client.Post(stuckReq);
+            Log.Warn($"infer reply missing >4000ms while client idle; re-posting same serial #{stuckReq.Serial} kind={d.Kind}");
+        }
+        if (hash == _lastHash)
         {
             if (_askedOpen && _shownState == ScanState.Ask && !_shownMapPeek && InputLog.Events.Count > 0)
             {
@@ -1424,11 +1451,13 @@ public sealed class AdvisorLoop : IDisposable
         _explainCompareRow = -1;
         _explainPending = false;
         Request req = new Request { Serial = ++_serial, Frame = frame };
+        _lastInferReq = req;
+        _lastInferPostTicks = Stopwatch.GetTimestamp();
         req.Header["op"] = "infer";
         req.Header["id"] = _serial;
         req.Header["game"] = _session + "-" + episode;
         req.Header["reset_flags"] = _frames.CurrentResetFlags;
-        if (_autoPlay.SolverHybrid)
+        if (autoUxGuardOff)
         {
             req.Header["ux_guard"] = false;
         }
@@ -2150,10 +2179,10 @@ public sealed class AdvisorLoop : IDisposable
             ? ""
             : _autoPlayMismatchPaused
                 ? (Labels.Chinese ? " · 自动暂停(不匹配)" : " · AUTO PAUSED")
-                : _autoPlay.SolverHybrid
-                    ? (CombatSolverBridge.Available ? (Labels.Chinese ? " · 混合(求解器+AI)" : " · SOLVER+AI") : (Labels.Chinese ? " · 混合(纯AI)" : " · AI AUTO"))
-                    : _autoPlay.SlEnabled
-                    ? (CombatSolverBridge.Available ? (Labels.Chinese ? " · 战斗求解器" : " · COMBAT SOLVER") : (Labels.Chinese ? " · 局外 SL" : " · EXTERNAL SL"))
+                : _autoPlay.SolverSessionMode
+                    ? (_autoPlay.CombatOnly
+                        ? (CombatSolverBridge.Available ? (Labels.Chinese ? " · 战斗求解器" : " · COMBAT SOLVER") : (Labels.Chinese ? " · 战斗AI(无求解器)" : " · COMBAT AI"))
+                        : (CombatSolverBridge.Available ? (Labels.Chinese ? " · 求解器+AI" : " · SOLVER+AI") : (Labels.Chinese ? " · 全自动AI" : " · AI AUTO")))
                     : _autoPlay.CombatOnly
                     ? (Labels.Chinese ? " · 仅战斗自动" : " · COMBAT AUTO")
                     : _autoPlay.MpHost
@@ -2175,10 +2204,10 @@ public sealed class AdvisorLoop : IDisposable
         {
             string txt = _autoPlayMismatchPaused
                 ? (Labels.Chinese ? "自动暂停(不匹配)" : "AUTO PAUSED")
-                : _autoPlay.SolverHybrid
-                    ? (CombatSolverBridge.Available ? (Labels.Chinese ? "混合(求解器+AI)" : "SOLVER+AI") : (Labels.Chinese ? "混合(纯AI)" : "AI AUTO"))
-                    : _autoPlay.SlEnabled
-                    ? (CombatSolverBridge.Available ? (Labels.Chinese ? "战斗求解器" : "COMBAT SOLVER") : (Labels.Chinese ? "局外 SL" : "EXTERNAL SL"))
+                : _autoPlay.SolverSessionMode
+                    ? (_autoPlay.CombatOnly
+                        ? (CombatSolverBridge.Available ? (Labels.Chinese ? "战斗求解器" : "COMBAT SOLVER") : (Labels.Chinese ? "战斗AI(无求解器)" : "COMBAT AI"))
+                        : (CombatSolverBridge.Available ? (Labels.Chinese ? "求解器+AI" : "SOLVER+AI") : (Labels.Chinese ? "全自动AI" : "AI AUTO")))
                     : _autoPlay.CombatOnly
                     ? (Labels.Chinese ? "仅战斗自动" : "COMBAT AUTO")
                     : _autoPlay.MpHost
@@ -2203,12 +2232,12 @@ public sealed class AdvisorLoop : IDisposable
         _lastMarked = -2;
 
         _hud.SetModel(
-            _autoPlay.SolverHybrid
-                ? (zh ? "混合爬塔 · 求解器战斗中" : "Solver+AI · Solver in combat")
-                : (zh ? "Combat Solver · 战斗路线求解器" : "Combat Solver · Route Solver"),
-            _autoPlay.SolverHybrid
-                ? (zh ? "混合模式：当前战斗由 Combat Solver 接管；出战斗后 AI 自动选牌与局外决策。" : "Hybrid mode: Combat Solver drives combat; AI handles picks & macro outside combat.")
-                : (zh ? "当前战斗由 Combat Solver 原生求解器接管，状态、计划与配置与求解器面板一致。" : "Combat Solver native engine is driving this combat; HUD mirrors solver status, plan and config."));
+            _autoPlay.CombatOnly
+                ? (zh ? "仅战斗自动 · 求解器战斗中" : "Combat Auto · Solver in combat")
+                : (zh ? "全自动 · 求解器战斗中" : "Full Auto · Solver in combat"),
+            _autoPlay.CombatOnly
+                ? (zh ? "仅战斗自动：当前战斗由 Combat Solver 接管；出战斗后由你操作。" : "Combat-only Auto: Combat Solver drives combat; non-combat stays with you.")
+                : (zh ? "全自动：当前战斗由 Combat Solver 接管；出战斗后 AI 自动选牌与局外决策。" : "Full Auto: Combat Solver drives combat; AI handles picks & macro outside combat."));
         _hud.SetWarning(null);
         _hud.SetStatus(CombatSolverBridge.DescribeStatus(view));
         string detail = string.IsNullOrWhiteSpace(view.OverlayDetail) ? _contextLine : view.OverlayDetail.Trim();

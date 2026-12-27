@@ -95,6 +95,8 @@ public sealed class Config
     // ---- Watchable Auto-Play (ALL OFF by default; press F10 in-game to toggle) ----
     [JsonPropertyName("autoplay_enabled")] public bool AutoplayEnabled { get; set; } = false;
     [JsonPropertyName("autoplay_decision_mode")] public string AutoplayDecisionMode { get; set; } = "FULL";
+    [JsonPropertyName("autoplay_combat_engine")] public string AutoplayCombatEngine { get; set; } = "ai";
+    [JsonPropertyName("autoplay_macro_engine")] public string AutoplayMacroEngine { get; set; } = "nosl";
     [JsonPropertyName("autoplay_sl_branch_count")] public int AutoplaySlBranchCount { get; set; } = 3;
     [JsonPropertyName("autoplay_sl_max_steps")] public int AutoplaySlMaxSteps { get; set; } = 8;
     [JsonPropertyName("autoplay_solver_normal_seconds")] public int AutoplaySolverNormalSeconds { get; set; } = 20;
@@ -175,10 +177,35 @@ public sealed class Config
         return mode?.Trim().ToUpperInvariant() switch
         {
             "COMBAT" => "COMBAT",
-            "SL" => "SL",
-            "HYBRID" or "SOLVER_HYBRID" or "MIXED" => "HYBRID",
             _ => "FULL",
         };
+    }
+
+    public static string NormalizeAutoplayCombatEngine(string? engine)
+    {
+        string e = (engine ?? "").Trim().ToLowerInvariant();
+        return e is "solver" or "sl" or "combatsolver" ? "solver" : "ai";
+    }
+
+    public static string NormalizeAutoplayMacroEngine(string? engine)
+    {
+        return string.Equals(engine?.Trim(), "sl", StringComparison.OrdinalIgnoreCase) ? "sl" : "nosl";
+    }
+
+    private void MigrateLegacyDecisionMode()
+    {
+        string raw = (AutoplayDecisionMode ?? "").Trim().ToUpperInvariant();
+        if (raw == "SL")
+        {
+            AutoplayCombatEngine = "solver";
+            AutoplayDecisionMode = "COMBAT";
+        }
+        else if (raw is "HYBRID" or "SOLVER_HYBRID" or "MIXED")
+        {
+            AutoplayCombatEngine = "solver";
+            AutoplayMacroEngine = "nosl";
+            AutoplayDecisionMode = "FULL";
+        }
     }
 
     public CustomSpeedPreset SaveOrUpdateCustomPreset(string name)
@@ -273,8 +300,11 @@ public sealed class Config
             TopP = 1.0f;
         }
         HighlightTopK = Math.Clamp(HighlightTopK, 0, 16);
+        MigrateLegacyDecisionMode();
         AutoplayGameMode = NormalizeAutoplayGameMode(AutoplayGameMode);
         AutoplayDecisionMode = NormalizeAutoplayDecisionMode(AutoplayDecisionMode);
+        AutoplayCombatEngine = NormalizeAutoplayCombatEngine(AutoplayCombatEngine);
+        AutoplayMacroEngine = NormalizeAutoplayMacroEngine(AutoplayMacroEngine);
         AutoplaySlBranchCount = Math.Clamp(AutoplaySlBranchCount, 2, 3);
         AutoplaySlMaxSteps = Math.Clamp(AutoplaySlMaxSteps, 1, 32);
         AutoplaySolverNormalSeconds = Math.Clamp(AutoplaySolverNormalSeconds, 5, 600);
@@ -333,6 +363,8 @@ public sealed class Config
         AutoplayAutoRestart = d.AutoplayAutoRestart;
         AutoplayGameMode = d.AutoplayGameMode;
         AutoplayDecisionMode = d.AutoplayDecisionMode;
+        AutoplayCombatEngine = d.AutoplayCombatEngine;
+        AutoplayMacroEngine = d.AutoplayMacroEngine;
         AutoplaySlBranchCount = d.AutoplaySlBranchCount;
         AutoplaySlMaxSteps = d.AutoplaySlMaxSteps;
         AutoplaySolverNormalSeconds = d.AutoplaySolverNormalSeconds;

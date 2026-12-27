@@ -302,12 +302,32 @@ public sealed class SettingsPanel : IDisposable
         AddChoicePill(autoplayModeChoices, zh ? "仅战斗自动" : "Combat Only",
             () => Config.NormalizeAutoplayDecisionMode(_cfg.AutoplayDecisionMode) == "COMBAT",
             () => { _cfg.AutoplayDecisionMode = "COMBAT"; NotifyChanged(immediateSave: true); });
-        AddChoicePill(autoplayModeChoices, zh ? "战斗求解器 / SL" : "Combat Solver / SL",
-            () => Config.NormalizeAutoplayDecisionMode(_cfg.AutoplayDecisionMode) == "SL",
-            () => { _cfg.AutoplayDecisionMode = "SL"; NotifyChanged(immediateSave: true); });
-        AddChoicePill(autoplayModeChoices, zh ? "求解器+AI混合" : "Solver + AI",
-            () => Config.NormalizeAutoplayDecisionMode(_cfg.AutoplayDecisionMode) == "HYBRID",
-            () => { _cfg.AutoplayDecisionMode = "HYBRID"; NotifyChanged(immediateSave: true); });
+        HFlowContainer combatEngineRow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        combatEngineRow.AddThemeConstantOverride("h_separation", (int)(8 * _scale));
+        combatEngineRow.AddThemeConstantOverride("v_separation", (int)(4 * _scale));
+        autoplayModeBox.AddChild(combatEngineRow);
+        MakeLabel(combatEngineRow, zh ? "战斗推理:" : "Combat Engine:", 12, Hud.Muted);
+        AddChoicePill(combatEngineRow, "AI",
+            () => Config.NormalizeAutoplayCombatEngine(_cfg.AutoplayCombatEngine) == "ai",
+            () => { _cfg.AutoplayCombatEngine = "ai"; NotifyChanged(immediateSave: true); });
+        AddChoicePill(combatEngineRow, zh ? "求解器" : "Solver",
+            () => Config.NormalizeAutoplayCombatEngine(_cfg.AutoplayCombatEngine) == "solver",
+            () => { _cfg.AutoplayCombatEngine = "solver"; NotifyChanged(immediateSave: true); });
+        HFlowContainer macroEngineRow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        macroEngineRow.AddThemeConstantOverride("h_separation", (int)(8 * _scale));
+        macroEngineRow.AddThemeConstantOverride("v_separation", (int)(4 * _scale));
+        autoplayModeBox.AddChild(macroEngineRow);
+        MakeLabel(macroEngineRow, zh ? "决策推理:" : "Decision Engine:", 12, Hud.Muted);
+        AddChoicePill(macroEngineRow, "NoSL",
+            () => Config.NormalizeAutoplayMacroEngine(_cfg.AutoplayMacroEngine) == "nosl",
+            () => { _cfg.AutoplayMacroEngine = "nosl"; NotifyChanged(immediateSave: true); });
+        Button slDisabledBtn = MakeButton(macroEngineRow, zh ? "SL(已停用)" : "SL (retired)", 12,
+            new Color(1f, 1f, 1f, 0.03f), new Color(0.4f, 0.4f, 0.4f, 0.3f), Hud.Muted);
+        slDisabledBtn.Disabled = true;
+        slDisabledBtn.TooltipText = zh
+            ? "旧 SL 世界线宿主已废弃：实测存档恢复全部失败且仅支持战斗内搜索，局外 SL 从未生效。当前实测最优选 NoSL。"
+            : "Legacy SL shadow host is retired (save restore failed and combat-only). Best tested policy uses NoSL.";
+        MakeLabel(macroEngineRow, zh ? "选牌与局外（SL宿主已废弃，最优选NoSL）" : "Picks & macro (legacy SL retired, NoSL optimal)", 11, Hud.Muted);
         HFlowContainer slOptionsRow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
         slOptionsRow.AddThemeConstantOverride("h_separation", (int)(8 * _scale));
         slOptionsRow.AddThemeConstantOverride("v_separation", (int)(4 * _scale));
@@ -342,37 +362,51 @@ public sealed class SettingsPanel : IDisposable
 
         void SyncAutoplayModeUi()
         {
-            string mode = Config.NormalizeAutoplayDecisionMode(_cfg.AutoplayDecisionMode);
+            string scope = Config.NormalizeAutoplayDecisionMode(_cfg.AutoplayDecisionMode);
+            string cEng = Config.NormalizeAutoplayCombatEngine(_cfg.AutoplayCombatEngine);
+            bool isSolver = cEng == "solver";
             bool hasCombatSolver = SpireAdvisor.Game.CombatSolverBridge.Available;
-            string selected = mode switch
-            {
-                "HYBRID" => zh ? "求解器+AI混合" : "Solver + AI",
-                "SL" => zh ? "战斗求解器" : "Combat Solver",
-                "COMBAT" => zh ? "仅战斗自动" : "Combat Only",
-                _ => zh ? "全自动" : "Full Auto",
-            };
-            autoplayModeBtn.Text = (zh ? "决策模式: " : "Decision Mode: ") + selected + (autoplayModeBox.Visible ? " ▴" : " ▾");
-            bool solverSessionMode = mode == "SL" || mode == "HYBRID";
-            autoplayModeBtn.TooltipText = zh ? "展开选择全自动、仅战斗自动、战斗求解器(SL)或求解器+AI混合" : "Choose full-auto, combat-only, combat solver (SL), or Solver+AI hybrid";
-            slOptionsRow.Visible = solverSessionMode;
-            solverLiveCfgLabel.Visible = solverSessionMode;
-            solverLiveCfgLabel.Text = solverSessionMode
+            string scopeName = scope == "COMBAT" ? (zh ? "仅战斗自动" : "Combat Only") : (zh ? "全自动" : "Full Auto");
+            string cEngName = isSolver ? (zh ? "求解器" : "Solver") : "AI";
+            autoplayModeBtn.Text = (zh ? "模式: " : "Mode: ") + scopeName
+                + (zh ? " · 战斗:" : " · Combat:") + cEngName
+                + (zh ? " · 选牌:NoSL" : " · Picks:NoSL")
+                + (autoplayModeBox.Visible ? " ▴" : " ▾");
+            autoplayModeBtn.TooltipText = zh
+                ? "展开分别设置：决策模式（全自动/仅战斗自动）、战斗推理（AI/求解器）、决策推理（NoSL/SL）"
+                : "Scope (Full/Combat-only), Combat engine (AI/Solver), Decision engine (NoSL/SL)";
+            slOptionsRow.Visible = isSolver;
+            solverLiveCfgLabel.Visible = isSolver;
+            solverLiveCfgLabel.Text = isSolver
                 ? (zh ? "求解器实时配置 · " : "Live solver config · ") + SpireAdvisor.Game.CombatSolverBridge.DescribeConfigLine(SpireAdvisor.Game.CombatSolverBridge.CaptureView())
                 : "";
-            autoplayModeHint.Text = mode == "HYBRID"
+
+            string solverPrefix = isSolver
                 ? (hasCombatSolver
-                    ? (zh ? "高胜率混合策略：单人战斗由 Combat Solver 内核接管（HUD 计划同源），策略 AI 纯贪心（关闭 UXGuard 手工覆盖）负责全部奖励选牌、非战斗卡组选牌与地图/商店/篝火/事件/开局/结算；求解器暂停、连续漂移、选牌停滞 1.5s、多人或求解器不支持时 AI 自动接管当前战斗并适时交还。按 F10 或上方「自动爬塔」开关启动。退出会话自动还原求解器原配置（仅内存覆盖）。"
-                          : "High-winrate hybrid: Combat Solver drives solo combat (mirrored on HUD); policy AI greedy (UXGuard off) handles all card picks, non-combat selections, map/shop/rest/event/start/game-over. AI takes over combat on solver pause/drift/selection stall/MP and hands back when ready. Toggle F10 or Auto-Play above to start. Solver config is memory-overridden and restored on exit.")
-                    : (zh ? "未检测到 Combat Solver：当前由策略 AI 纯贪心全自动接管战斗与局外（UXGuard 关闭）；加载 Combat Solver 后自动变为求解器打局内。"
-                          : "Combat Solver not detected: policy AI greedy drives everything (UXGuard off); loads solver automatically once Combat Solver is present."))
-                : mode == "SL"
-                ? (hasCombatSolver
-                    ? (zh ? "单人战斗（含恐惧/领域强化）交给 Combat Solver 内核，瓦皮血量已计入跨场经济目标；HUD 计划、状态与配置和求解器界面同源显示。求解器暂停或连续漂移时策略模型当回合兜底、下回合自动重试；多人战斗由策略模型接管；局外由你操作。退出求解器会话自动还原其原配置（仅内存覆盖，不改配置文件）。"
-                          : "Solo combat (incl. Dread domains) runs on Combat Solver with Wuppy HP valued in its persistent economic objective; HUD mirrors solver plan, status and config. Policy AI covers solver pauses/drift for the current turn and retries next turn; multiplayer combat uses the policy AI; non-combat stays with you. Solver settings are memory-overridden during delegation and restored on exit without touching disk.")
-                    : (zh ? "未检测到 Combat Solver：单人和多人战斗均由策略模型接管并在 HUD 显示策略计划，局外由你操作。" : "Combat Solver not detected: policy AI drives solo and multiplayer combat with its own HUD plan; non-combat stays with you."))
-                : mode == "COMBAT"
-                    ? (zh ? "AI 只执行战斗及战斗内选牌；地图、奖励、事件、商店、开局与结算由你操作。" : "AI handles combat and in-combat card selection. You control maps, rewards, events, shops, run start, and game over.")
-                    : (zh ? "AI 执行战斗与局外决策；按 F10 开关时沿用所选模式。" : "AI handles combat and out-of-combat decisions. F10 keeps the selected mode.");
+                    ? (zh ? "单人战斗由 Combat Solver 求解器接管（HUD 与求解器面板同源，瓦皮血量计入经济目标）" : "Solo combat runs on Combat Solver (HUD mirrors solver, Wuppy HP valued)")
+                    : (zh ? "未检测到 Combat Solver，战斗暂由策略 AI 接管（加载求解器后自动交还）" : "Combat Solver not found; AI drives combat until solver loads"))
+                : (zh ? "战斗由策略 AI 推理" : "Combat driven by policy AI");
+
+            string scopeDesc;
+            if (scope == "COMBAT")
+            {
+                scopeDesc = zh
+                    ? solverPrefix + "；局外（地图/奖励选牌/商店/篝火/事件/开局/结算）全部由你操作。"
+                    : solverPrefix + "; non-combat (map, rewards, shop, rest, events, run start, game over) stays with you.";
+            }
+            else
+            {
+                scopeDesc = zh
+                    ? solverPrefix + "；选牌与全部局外由贪心 AI 直出（NoSL，关闭 UXGuard 手工覆盖）。"
+                    : solverPrefix + "; card picks and all macro decisions use greedy policy AI (NoSL, UXGuard off).";
+            }
+            autoplayModeHint.Text = scopeDesc
+                + (isSolver
+                    ? (zh
+                        ? " 求解器暂停、连续漂移、选牌停滞 1.5s、多人或不支持战斗时，若开启「暂停时策略兜底」由 AI 接管并适时交还；关闭兜底则暂停时交给你。退出会话自动还原求解器原配置。按 F10 或「自动爬塔」启动。"
+                        : " On solver pause/drift/stall/MP, AI covers when fallback is enabled (otherwise you). Solver settings restored on exit. Press F10 or Auto-Play to start.")
+                    : (zh ? " 按 F10 或上方「自动爬塔」开关启动。" : " Press F10 or Auto-Play above to start."))
+                + (zh ? " 旧 SL 世界线宿主已废弃（局外 SL 从未生效），实测最优选牌与局外为 NoSL。" : " Legacy SL host is retired; best tested policy uses NoSL.");
         }
         autoplayModeBtn.Pressed += () =>
         {

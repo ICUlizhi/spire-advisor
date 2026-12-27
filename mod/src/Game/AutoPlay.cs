@@ -94,10 +94,10 @@ public sealed partial class AutoPlay : IDisposable
 {
     public bool Enabled { get; set; }
     public string DecisionMode { get; private set; } = "FULL";
-    public bool CombatOnly => Config.NormalizeAutoplayDecisionMode(DecisionMode) is "COMBAT" or "SL";
-    public bool SlEnabled => Config.NormalizeAutoplayDecisionMode(DecisionMode) == "SL";
-    public bool SolverHybrid => Config.NormalizeAutoplayDecisionMode(DecisionMode) == "HYBRID";
-    public bool SolverSessionMode => SlEnabled || SolverHybrid;
+    public string CombatEngine { get; private set; } = "ai";
+    public string MacroEngine { get; private set; } = "nosl";
+    public bool CombatOnly => Config.NormalizeAutoplayDecisionMode(DecisionMode) == "COMBAT";
+    public bool SolverSessionMode => Config.NormalizeAutoplayCombatEngine(CombatEngine) == "solver";
     public bool AutoRestart { get; set; }
     public string RestartGameMode { get; set; } = "AUTO";
     public bool MpSparring { get; set; }
@@ -204,7 +204,11 @@ public sealed partial class AutoPlay : IDisposable
         bool prevMpSparring = MpSparring;
         bool prevMpHost = MpHost;
         string prevDecisionMode = DecisionMode;
+        string prevCombatEngine = CombatEngine;
+        string prevMacroEngine = MacroEngine;
         DecisionMode = Config.NormalizeAutoplayDecisionMode(cfg.AutoplayDecisionMode);
+        CombatEngine = Config.NormalizeAutoplayCombatEngine(cfg.AutoplayCombatEngine);
+        MacroEngine = Config.NormalizeAutoplayMacroEngine(cfg.AutoplayMacroEngine);
         int prevSn = SolverNormalSeconds, prevSe = SolverEliteSeconds, prevSb = SolverBossSeconds, prevSd = SolverDop;
         SolverNormalSeconds = Math.Clamp(cfg.AutoplaySolverNormalSeconds, 5, 600);
         SolverEliteSeconds = Math.Clamp(cfg.AutoplaySolverEliteSeconds, 5, 600);
@@ -249,7 +253,7 @@ public sealed partial class AutoPlay : IDisposable
         MenuStartMs = Math.Clamp(cfg.AutoplayDelayMenuStartMs, 500, 30000);
         HoverClearMs = Math.Clamp(cfg.AutoplayHoverClearMs, 0, 10000);
         DoubleClickGuardMs = Math.Clamp(cfg.AutoplayDoubleClickGuardMs, 500, 15000);
-        if (prevDecisionMode != DecisionMode)
+        if (prevDecisionMode != DecisionMode || prevCombatEngine != CombatEngine || prevMacroEngine != MacroEngine)
         {
             ResetPending();
         }
@@ -263,7 +267,7 @@ public sealed partial class AutoPlay : IDisposable
     public static bool AllowsDecision(string mode, DecisionKind kind, bool combatInProgress)
     {
         string normalized = Config.NormalizeAutoplayDecisionMode(mode);
-        if (normalized == "COMBAT" || normalized == "SL")
+        if (normalized == "COMBAT")
         {
             return kind == DecisionKind.Combat || (kind == DecisionKind.CardSelect && combatInProgress);
         }
@@ -796,14 +800,12 @@ public sealed partial class AutoPlay : IDisposable
         {
             _pendingSig = 0;
             _awaitingExecOutcome = false;
-            RunStatusText = SlEnabled
-                ? (Labels.Chinese ? $"求解器模式 · {Labels.Kind(d.Kind)}由你操作" : $"Solver mode · {Labels.Kind(d.Kind)} is yours")
-                : (Labels.Chinese ? $"仅战斗自动 · {Labels.Kind(d.Kind)}由你操作" : $"Combat-only Auto · {Labels.Kind(d.Kind)} is yours");
+            RunStatusText = Labels.Chinese ? $"仅战斗自动 · {Labels.Kind(d.Kind)}由你操作" : $"Combat-only Auto · {Labels.Kind(d.Kind)} is yours";
             return;
         }
         if (CombatOnly)
         {
-            RunStatusText = SlEnabled
+            RunStatusText = SolverSessionMode
                 ? SlPolicyDrivingStatusText
                 : (Labels.Chinese ? "仅战斗自动 · AI 正在执行战斗决策" : "Combat-only Auto · AI is handling combat");
         }

@@ -65,17 +65,7 @@ public sealed partial class AutoPlay
             }
             _slMpPolicyActive = false;
             _slLastView = null;
-            if (SolverHybrid)
-            {
-                SetSlStatus(loop, Labels.Chinese
-                    ? "混合爬塔 · AI 负责选牌与局外（进入单人战斗自动交求解器）"
-                    : "Solver+AI · AI handles card picks & macro (solver takes solo combat)");
-                return false;
-            }
-            SetSlStatus(loop, Labels.Chinese
-                ? "求解器模式 · 局外由你操作（进入单人战斗自动接管）"
-                : "Solver mode · non-combat is yours (auto-engages in solo combat)");
-            return true;
+            return false;
         }
 
         bool isMp = run.Players.Count != 1 || CombatSolverBridge.IsMultiplayerSession;
