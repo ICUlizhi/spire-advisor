@@ -105,6 +105,8 @@ public sealed class AdvisorLoop : IDisposable
     private ulong _lastHash;
     private Request? _lastInferReq;
     private long _lastInferPostTicks;
+    private bool _solverHudActive;
+    private long _lastInvalidateSerial = -1;
     private double _modelSwitchStartedMs;
     private int _lastEpisode = -1;
     private int _step;
@@ -160,6 +162,21 @@ public sealed class AdvisorLoop : IDisposable
     public ulong DecisionHash => _lastHash;
 
     public void RequestImmediateScan() => _nextScan = 0;
+
+    public void InvalidateInferenceForCurrentFrame(string reason)
+    {
+        if (_lastInvalidateSerial == _serial && _reply == null)
+        {
+            _nextScan = 0;
+            return;
+        }
+        _lastInvalidateSerial = _serial;
+        _lastHash = 0;
+        _reply = null;
+        _askedOpen = false;
+        _nextScan = 0;
+        Log.Warn($"forcing fresh inference ({reason}): serial={_serial} shownLabels={_shownLabels.Count} shownActions={_shownActions.Count}");
+    }
 
     public void RequestStatusRefresh() => Render();
 
@@ -1240,6 +1257,7 @@ public sealed class AdvisorLoop : IDisposable
     {
         AskDecision = null;
         _lastHash = 0;
+        _solverHudActive = false;
         _shownSerial = -1;
         _shownDecision = null;
         _reply = null;
@@ -1376,6 +1394,22 @@ public sealed class AdvisorLoop : IDisposable
         ulong hash = FrameSource.ContentHash(frame);
         bool autoUxGuardOff = _autoPlay.Enabled;
         if (autoUxGuardOff) hash ^= 0x517CC1B727220A95UL;
+        if (_autoPlay.SlSolverOwnsCombat && d.Kind is DecisionKind.Combat or DecisionKind.CardSelect)
+        {
+            _solverHudActive = true;
+            AskDecision = null;
+            _explainCompareRow = -1;
+            _explainPending = false;
+            RenderSolverOwnedHud();
+            return;
+        }
+        if (_solverHudActive)
+        {
+            _solverHudActive = false;
+            _lastHash = 0;
+            _reply = null;
+            Log.Info("solver HUD released; forcing fresh policy inference for current frame");
+        }
         AskDecision = r.State == ScanState.Ask ? d : null;
         if (hash == _lastHash)
         {
@@ -1442,13 +1476,6 @@ public sealed class AdvisorLoop : IDisposable
             _shownLabels.Add(Labels.Of(d, i));
         }
         _contextLine = ContextLine(d, r);
-        if (_autoPlay.SlSolverOwnsCombat && d.Kind is DecisionKind.Combat or DecisionKind.CardSelect)
-        {
-            _explainCompareRow = -1;
-            _explainPending = false;
-            RenderSolverOwnedHud();
-            return;
-        }
         _reply = null;
         _explainCompareRow = -1;
         _explainPending = false;
@@ -1796,6 +1823,20 @@ public sealed class AdvisorLoop : IDisposable
         _rfMismatchStreak = 0;
         _lastMismatchRf = 0;
         _serverError = "";
+        if (_shownState == ScanState.Ask && reply["actions"] is JsonArray checkActs)
+        {
+            for (int i = 0; i < checkActs.Count; i++)
+            {
+                if (checkActs[i] is not JsonObject ca || ca["row"] is not JsonValue crv || !crv.TryGetValue(out int rIdx) || rIdx < 0 || rIdx >= _shownLabels.Count)
+                {
+                    Log.Warn($"dropping reply #{serial} with out-of-range row for {_shownLabels.Count} labels; forcing fresh infer");
+                    _lastHash = 0;
+                    _reply = null;
+                    _nextScan = 0;
+                    return;
+                }
+            }
+        }
         _shownSerial = serial;
         _reply = reply;
         _explainReply = null;

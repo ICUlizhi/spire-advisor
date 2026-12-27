@@ -851,6 +851,8 @@ public sealed partial class AutoPlay : IDisposable
 
         if (targetRow < 0 || targetRow >= d.Actions.Count)
         {
+            loop.InvalidateInferenceForCurrentFrame($"targetRow={targetRow} out of [0,{d.Actions.Count})");
+            _pendingSig = 0;
             return;
         }
 
@@ -1679,11 +1681,16 @@ public sealed partial class AutoPlay : IDisposable
             return;
         }
 
-        if (SaveManager.Instance.GetDiscoveredEpochCount() == 0
-            && TryTimelineClick(screen.GetNodeOrNull<NBackButton>("BackButton"),
-                zh ? "解锁完成，返回主菜单" : "timeline complete; return to main menu", nowMs))
+        if (nowMs - _lastTimelineActionMs >= 2000)
         {
-            LobbyStatusText = zh ? "通关解锁已确认，准备自动重开…" : "Timeline complete; preparing to relaunch…";
+            NBackButton? backBtn = screen.GetNodeOrNull<NBackButton>("BackButton")
+                ?? screen.GetNodeOrNull<NBackButton>("%BackButton")
+                ?? Assist.FindAll<NBackButton>(screen).FirstOrDefault(b => IsButtonClickable(b));
+            if (TryTimelineClick(backBtn,
+                zh ? "解锁完成，返回主菜单" : "timeline complete; return to main menu", nowMs))
+            {
+                LobbyStatusText = zh ? "通关解锁已确认，准备自动重开…" : "Timeline complete; preparing to relaunch…";
+            }
         }
     }
 
