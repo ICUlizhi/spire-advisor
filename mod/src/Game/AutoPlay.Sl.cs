@@ -44,6 +44,7 @@ public sealed partial class AutoPlay
     private double _slSelectionStallSinceMs = -1;
     private int _slResumeAttemptsThisTurn;
     private bool _slFallbackActive;
+    private bool _slPromptFallbackHeld;
     private bool _slMpPolicyActive;
     private CombatSolverBridge.SolverView? _slLastView;
 
@@ -107,6 +108,7 @@ public sealed partial class AutoPlay
             _slSolverDriving = false;
             _slEverEngagedRoom = false;
             _slFallbackActive = false;
+            _slPromptFallbackHeld = false;
             _slLastTurnForSolver = -1;
             _slPauseStartedMs = -1;
             _slResumeAttemptsThisTurn = 0;
@@ -139,6 +141,39 @@ public sealed partial class AutoPlay
             _slResumeAttemptsThisTurn = 0;
             _slPauseStartedMs = -1;
             _slFallbackActive = false;
+            _slPromptFallbackHeld = false;
+        }
+
+        bool promptOpen = CombatSolverBridge.IsSelectionPromptOpen();
+        if (!promptOpen)
+        {
+            _slPromptFallbackHeld = false;
+            _slSelectionStallSinceMs = -1;
+        }
+        if (SolverPolicyFallback && promptOpen)
+        {
+            if (_slPromptFallbackHeld)
+            {
+                _slSolverDriving = false;
+                _slFallbackActive = true;
+                SetSlStatus(loop, PolicyStatusForSlFallback(view));
+                return false;
+            }
+            if (_slSelectionStallSinceMs < 0)
+            {
+                _slSelectionStallSinceMs = _lastTickMs;
+            }
+            double promptWaitMs = _lastTickMs - _slSelectionStallSinceMs;
+            if (!view.CanSolveNow || promptWaitMs >= 1500)
+            {
+                _slFallbackActive = true;
+                _slPromptFallbackHeld = true;
+                _slSolverDriving = false;
+                _slSelectionStallSinceMs = -1;
+                Log.Info($"autoplay CombatSolver prompt policy fallback engaged (immediate={!view.CanSolveNow}, waited={promptWaitMs:0}ms, status={view.StatusCode}, rejection={view.CanSolveRejection})");
+                SetSlStatus(loop, PolicyStatusForSlFallback(view));
+                return false;
+            }
         }
 
         bool solverWorking = view.Valid && view.CombatActive
@@ -177,30 +212,7 @@ public sealed partial class AutoPlay
             return false;
         }
 
-        if (SolverPolicyFallback && !solverWorking && CombatSolverBridge.IsSelectionPromptOpen())
-        {
-            if (_slSelectionStallSinceMs < 0)
-            {
-                _slSelectionStallSinceMs = _lastTickMs;
-                Log.Info($"autoplay CombatSolver idle on open selection prompt; {1500}ms grace before policy fallback");
-            }
-            double stalledMs = _lastTickMs - _slSelectionStallSinceMs;
-            if (stalledMs >= 1500)
-            {
-                _slFallbackActive = true;
-                _slSolverDriving = false;
-                _slSelectionStallSinceMs = -1;
-                Log.Warn($"autoplay CombatSolver selection prompt unhandled for {stalledMs:0}ms (status={view.StatusCode} canSolve={view.CanSolveNow} rejection={view.CanSolveRejection}); policy fallback engaged");
-                SetSlStatus(loop, PolicyStatusForSlFallback(view));
-                return false;
-            }
-        }
-        else
-        {
-            _slSelectionStallSinceMs = -1;
-        }
-
-        bool readyToEngage = CombatSolverBridge.IsReadyToEngage();
+        bool readyToEngage = !promptOpen && CombatSolverBridge.IsReadyToEngage();
         if (readyToEngage && _slResumeAttemptsThisTurn < 2)
         {
             if (_slPauseStartedMs < 0)
@@ -303,6 +315,7 @@ public sealed partial class AutoPlay
         _slSolverRoom = null;
         _slEverEngagedRoom = false;
         _slFallbackActive = false;
+        _slPromptFallbackHeld = false;
         _slMpPolicyActive = false;
         _slLastTurnForSolver = -1;
         _slPauseStartedMs = -1;
