@@ -94,8 +94,10 @@ public sealed partial class AutoPlay : IDisposable
 {
     public bool Enabled { get; set; }
     public string DecisionMode { get; private set; } = "FULL";
-    public bool CombatOnly => Config.NormalizeAutoplayDecisionMode(DecisionMode) != "FULL";
+    public bool CombatOnly => Config.NormalizeAutoplayDecisionMode(DecisionMode) is "COMBAT" or "SL";
     public bool SlEnabled => Config.NormalizeAutoplayDecisionMode(DecisionMode) == "SL";
+    public bool SolverHybrid => Config.NormalizeAutoplayDecisionMode(DecisionMode) == "HYBRID";
+    public bool SolverSessionMode => SlEnabled || SolverHybrid;
     public bool AutoRestart { get; set; }
     public string RestartGameMode { get; set; } = "AUTO";
     public bool MpSparring { get; set; }
@@ -261,11 +263,11 @@ public sealed partial class AutoPlay : IDisposable
     public static bool AllowsDecision(string mode, DecisionKind kind, bool combatInProgress)
     {
         string normalized = Config.NormalizeAutoplayDecisionMode(mode);
-        if (normalized != "COMBAT" && normalized != "SL")
+        if (normalized == "COMBAT" || normalized == "SL")
         {
-            return true;
+            return kind == DecisionKind.Combat || (kind == DecisionKind.CardSelect && combatInProgress);
         }
-        return kind == DecisionKind.Combat || (kind == DecisionKind.CardSelect && combatInProgress);
+        return true;
     }
 
     public void ResetPending()
@@ -433,7 +435,7 @@ public sealed partial class AutoPlay : IDisposable
 
         if (run != null && isRealGameOver)
         {
-            if (_slSolverDriving)
+            if (_slSolverDriving || _slDelegationActive)
             {
                 StopCombatSolver();
             }
@@ -475,14 +477,14 @@ public sealed partial class AutoPlay : IDisposable
         }
         _gameOverSeenMs = -1;
 
-        if (run != null && SlEnabled && TryDriveCombatSolver(loop, run))
+        if (run != null && SolverSessionMode && TryDriveCombatSolver(loop, run))
         {
             return;
         }
 
         if (run == null)
         {
-            if (_slSolverDriving)
+            if (_slSolverDriving || _slDelegationActive)
             {
                 StopCombatSolver();
             }

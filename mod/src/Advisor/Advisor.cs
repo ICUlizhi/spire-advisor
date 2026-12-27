@@ -569,7 +569,7 @@ public sealed class AdvisorLoop : IDisposable
                 UpdateMismatchWarning();
                 ConnectionStatus(null);
             }
-            bool slMode = _autoPlay.SlEnabled;
+            bool slMode = _autoPlay.SolverSessionMode;
             _autoPlay.Tick(this, now, paused: _settings.Visible || _modelSwitching || (mismatchPaused && !slMode));
             if (_autoPlay.SlSolverOwnsCombat && now - _lastSolverHudRefreshMs >= 250)
             {
@@ -1365,7 +1365,7 @@ public sealed class AdvisorLoop : IDisposable
         _encodeMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
         ulong hash = FrameSource.ContentHash(frame);
         AskDecision = r.State == ScanState.Ask ? d : null;
-        if (hash == _lastHash && !(_autoPlay.SlEnabled && !_autoPlay.SlSolverOwnsCombat && _reply == null && r.State == ScanState.Ask))
+        if (hash == _lastHash && !(_autoPlay.SolverSessionMode && !_autoPlay.SlSolverOwnsCombat && _reply == null && r.State == ScanState.Ask))
         {
             if (_askedOpen && _shownState == ScanState.Ask && !_shownMapPeek && InputLog.Events.Count > 0)
             {
@@ -1428,6 +1428,10 @@ public sealed class AdvisorLoop : IDisposable
         req.Header["id"] = _serial;
         req.Header["game"] = _session + "-" + episode;
         req.Header["reset_flags"] = _frames.CurrentResetFlags;
+        if (_autoPlay.SolverHybrid)
+        {
+            req.Header["ux_guard"] = false;
+        }
         string runGameMode = CurrentRunGameMode();
         if (!string.IsNullOrEmpty(runGameMode))
         {
@@ -1491,7 +1495,7 @@ public sealed class AdvisorLoop : IDisposable
 
     private void TrackSlReplayRoom(ScanResult now)
     {
-        if (_autoPlay.SlEnabled)
+        if (_autoPlay.SolverSessionMode)
         {
             return;
         }
@@ -1507,7 +1511,7 @@ public sealed class AdvisorLoop : IDisposable
 
     private void TrackSlReplayAction(int action)
     {
-        if (_autoPlay.SlEnabled)
+        if (_autoPlay.SolverSessionMode)
         {
             return;
         }
@@ -2146,7 +2150,9 @@ public sealed class AdvisorLoop : IDisposable
             ? ""
             : _autoPlayMismatchPaused
                 ? (Labels.Chinese ? " · 自动暂停(不匹配)" : " · AUTO PAUSED")
-                : _autoPlay.SlEnabled
+                : _autoPlay.SolverHybrid
+                    ? (CombatSolverBridge.Available ? (Labels.Chinese ? " · 混合(求解器+AI)" : " · SOLVER+AI") : (Labels.Chinese ? " · 混合(纯AI)" : " · AI AUTO"))
+                    : _autoPlay.SlEnabled
                     ? (CombatSolverBridge.Available ? (Labels.Chinese ? " · 战斗求解器" : " · COMBAT SOLVER") : (Labels.Chinese ? " · 局外 SL" : " · EXTERNAL SL"))
                     : _autoPlay.CombatOnly
                     ? (Labels.Chinese ? " · 仅战斗自动" : " · COMBAT AUTO")
@@ -2169,7 +2175,9 @@ public sealed class AdvisorLoop : IDisposable
         {
             string txt = _autoPlayMismatchPaused
                 ? (Labels.Chinese ? "自动暂停(不匹配)" : "AUTO PAUSED")
-                : _autoPlay.SlEnabled
+                : _autoPlay.SolverHybrid
+                    ? (CombatSolverBridge.Available ? (Labels.Chinese ? "混合(求解器+AI)" : "SOLVER+AI") : (Labels.Chinese ? "混合(纯AI)" : "AI AUTO"))
+                    : _autoPlay.SlEnabled
                     ? (CombatSolverBridge.Available ? (Labels.Chinese ? "战斗求解器" : "COMBAT SOLVER") : (Labels.Chinese ? "局外 SL" : "EXTERNAL SL"))
                     : _autoPlay.CombatOnly
                     ? (Labels.Chinese ? "仅战斗自动" : "COMBAT AUTO")
@@ -2194,8 +2202,13 @@ public sealed class AdvisorLoop : IDisposable
         _ranked.Clear();
         _lastMarked = -2;
 
-        _hud.SetModel(zh ? "Combat Solver · 战斗路线求解器" : "Combat Solver · Route Solver",
-            zh ? "当前战斗由 Combat Solver 原生求解器接管，状态、计划与配置与求解器面板一致。" : "Combat Solver native engine is driving this combat; HUD mirrors solver status, plan and config.");
+        _hud.SetModel(
+            _autoPlay.SolverHybrid
+                ? (zh ? "混合爬塔 · 求解器战斗中" : "Solver+AI · Solver in combat")
+                : (zh ? "Combat Solver · 战斗路线求解器" : "Combat Solver · Route Solver"),
+            _autoPlay.SolverHybrid
+                ? (zh ? "混合模式：当前战斗由 Combat Solver 接管；出战斗后 AI 自动选牌与局外决策。" : "Hybrid mode: Combat Solver drives combat; AI handles picks & macro outside combat.")
+                : (zh ? "当前战斗由 Combat Solver 原生求解器接管，状态、计划与配置与求解器面板一致。" : "Combat Solver native engine is driving this combat; HUD mirrors solver status, plan and config."));
         _hud.SetWarning(null);
         _hud.SetStatus(CombatSolverBridge.DescribeStatus(view));
         string detail = string.IsNullOrWhiteSpace(view.OverlayDetail) ? _contextLine : view.OverlayDetail.Trim();

@@ -305,6 +305,9 @@ public sealed class SettingsPanel : IDisposable
         AddChoicePill(autoplayModeChoices, zh ? "战斗求解器 / SL" : "Combat Solver / SL",
             () => Config.NormalizeAutoplayDecisionMode(_cfg.AutoplayDecisionMode) == "SL",
             () => { _cfg.AutoplayDecisionMode = "SL"; NotifyChanged(immediateSave: true); });
+        AddChoicePill(autoplayModeChoices, zh ? "求解器+AI混合" : "Solver + AI",
+            () => Config.NormalizeAutoplayDecisionMode(_cfg.AutoplayDecisionMode) == "HYBRID",
+            () => { _cfg.AutoplayDecisionMode = "HYBRID"; NotifyChanged(immediateSave: true); });
         HFlowContainer slOptionsRow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = false };
         slOptionsRow.AddThemeConstantOverride("h_separation", (int)(8 * _scale));
         slOptionsRow.AddThemeConstantOverride("v_separation", (int)(4 * _scale));
@@ -341,15 +344,28 @@ public sealed class SettingsPanel : IDisposable
         {
             string mode = Config.NormalizeAutoplayDecisionMode(_cfg.AutoplayDecisionMode);
             bool hasCombatSolver = SpireAdvisor.Game.CombatSolverBridge.Available;
-            string selected = mode == "SL" ? (zh ? "战斗求解器" : "Combat Solver") : mode == "COMBAT" ? (zh ? "仅战斗自动" : "Combat Only") : (zh ? "全自动" : "Full Auto");
+            string selected = mode switch
+            {
+                "HYBRID" => zh ? "求解器+AI混合" : "Solver + AI",
+                "SL" => zh ? "战斗求解器" : "Combat Solver",
+                "COMBAT" => zh ? "仅战斗自动" : "Combat Only",
+                _ => zh ? "全自动" : "Full Auto",
+            };
             autoplayModeBtn.Text = (zh ? "决策模式: " : "Decision Mode: ") + selected + (autoplayModeBox.Visible ? " ▴" : " ▾");
-            autoplayModeBtn.TooltipText = zh ? "展开选择全自动、仅战斗自动或战斗求解器" : "Choose full-auto, combat-only, or combat solver";
-            slOptionsRow.Visible = mode == "SL";
-            solverLiveCfgLabel.Visible = mode == "SL";
-            solverLiveCfgLabel.Text = mode == "SL"
+            bool solverSessionMode = mode == "SL" || mode == "HYBRID";
+            autoplayModeBtn.TooltipText = zh ? "展开选择全自动、仅战斗自动、战斗求解器(SL)或求解器+AI混合" : "Choose full-auto, combat-only, combat solver (SL), or Solver+AI hybrid";
+            slOptionsRow.Visible = solverSessionMode;
+            solverLiveCfgLabel.Visible = solverSessionMode;
+            solverLiveCfgLabel.Text = solverSessionMode
                 ? (zh ? "求解器实时配置 · " : "Live solver config · ") + SpireAdvisor.Game.CombatSolverBridge.DescribeConfigLine(SpireAdvisor.Game.CombatSolverBridge.CaptureView())
                 : "";
-            autoplayModeHint.Text = mode == "SL"
+            autoplayModeHint.Text = mode == "HYBRID"
+                ? (hasCombatSolver
+                    ? (zh ? "高胜率混合策略：单人战斗由 Combat Solver 内核接管（HUD 计划同源），策略 AI 纯贪心（关闭 UXGuard 手工覆盖）负责全部奖励选牌、非战斗卡组选牌与地图/商店/篝火/事件/开局/结算；求解器暂停、连续漂移、选牌停滞 1.5s、多人或求解器不支持时 AI 自动接管当前战斗并适时交还。按 F10 或上方「自动爬塔」开关启动。退出会话自动还原求解器原配置（仅内存覆盖）。"
+                          : "High-winrate hybrid: Combat Solver drives solo combat (mirrored on HUD); policy AI greedy (UXGuard off) handles all card picks, non-combat selections, map/shop/rest/event/start/game-over. AI takes over combat on solver pause/drift/selection stall/MP and hands back when ready. Toggle F10 or Auto-Play above to start. Solver config is memory-overridden and restored on exit.")
+                    : (zh ? "未检测到 Combat Solver：当前由策略 AI 纯贪心全自动接管战斗与局外（UXGuard 关闭）；加载 Combat Solver 后自动变为求解器打局内。"
+                          : "Combat Solver not detected: policy AI greedy drives everything (UXGuard off); loads solver automatically once Combat Solver is present."))
+                : mode == "SL"
                 ? (hasCombatSolver
                     ? (zh ? "单人战斗（含恐惧/领域强化）交给 Combat Solver 内核，瓦皮血量已计入跨场经济目标；HUD 计划、状态与配置和求解器界面同源显示。求解器暂停或连续漂移时策略模型当回合兜底、下回合自动重试；多人战斗由策略模型接管；局外由你操作。退出求解器会话自动还原其原配置（仅内存覆盖，不改配置文件）。"
                           : "Solo combat (incl. Dread domains) runs on Combat Solver with Wuppy HP valued in its persistent economic objective; HUD mirrors solver plan, status and config. Policy AI covers solver pauses/drift for the current turn and retries next turn; multiplayer combat uses the policy AI; non-combat stays with you. Solver settings are memory-overridden during delegation and restored on exit without touching disk.")

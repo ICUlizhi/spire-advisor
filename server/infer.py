@@ -2231,7 +2231,10 @@ class AdvisorEngine:
         reset_flags: int | None = None,
         peek: bool = False,
         game_mode: str | None = None,
+        ux_guard: bool | None = None,
     ) -> dict[str, Any]:
+        if ux_guard is not None and not isinstance(ux_guard, bool):
+            raise ValueError(f"'ux_guard' must be a bool or None, got {ux_guard!r}")
         if isinstance(req_id, bool) or not isinstance(req_id, int):
             raise ValueError(f"'id' must be an int, got {req_id!r}")
         if not isinstance(game, str) or not game:
@@ -2496,7 +2499,8 @@ class AdvisorEngine:
                 zm_base = np.where(legal, masked_logits, -np.inf)
                 orig_action = int(np.argmax(zm_base))
 
-                if self.ux_guard_enabled:
+                use_ux_guard = self.ux_guard_enabled if ux_guard is None else bool(self.ux_guard_enabled and ux_guard)
+                if use_ux_guard:
                     def _preinfer_card_reward(pre_frame: Frame, card_act_idx: int) -> np.ndarray | None:
                         try:
                             enc_pre = m.tok.encode_batch([pre_frame], sort=True)
@@ -2657,7 +2661,7 @@ class AdvisorEngine:
                         "ux_guard_reason": ux_res.reason,
                         "ux_guard_banned_rows": out_ux_banned,
                     },
-                    "ux_guard_enabled": self.ux_guard_enabled,
+                    "ux_guard_enabled": use_ux_guard,
                     "ux_guard_event": ux_res.event,
                     "ux_guard_reason": ux_res.reason,
                     "ux_guard_orig_row": out_ux_orig,
@@ -2876,6 +2880,7 @@ class AdvisorEngine:
                 reset_flags=header.get("reset_flags"),
                 peek=header.get("peek", False),
                 game_mode=header.get("game_mode"),
+                ux_guard=header.get("ux_guard"),
             )
         if op == "explain":
             if "id" not in header:

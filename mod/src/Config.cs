@@ -176,6 +176,7 @@ public sealed class Config
         {
             "COMBAT" => "COMBAT",
             "SL" => "SL",
+            "HYBRID" or "SOLVER_HYBRID" or "MIXED" => "HYBRID",
             _ => "FULL",
         };
     }
