@@ -909,6 +909,11 @@ public sealed partial class AutoPlay : IDisposable
             return;
         }
 
+        if (d.Kind == DecisionKind.CardReward && !Assist.IsCardRewardActionReady(d.Actions[targetRow]))
+        {
+            return;
+        }
+
         if (sig == _lastExecSig && !_lastAttemptCountedFailure)
         {
             _consecutiveFailures++;

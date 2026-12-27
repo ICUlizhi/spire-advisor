@@ -1377,23 +1377,25 @@ public sealed class AdvisorLoop : IDisposable
         bool autoUxGuardOff = _autoPlay.Enabled;
         if (autoUxGuardOff) hash ^= 0x517CC1B727220A95UL;
         AskDecision = r.State == ScanState.Ask ? d : null;
-        double sinceInferPostMs = _lastInferPostTicks == 0 ? 0.0 : (Stopwatch.GetTimestamp() - _lastInferPostTicks) * 1000.0 / Stopwatch.Frequency;
-        bool inferRequestStuck = r.State == ScanState.Ask
-            && _reply == null
-            && !_modelSwitching
-            && _lastInferReq != null
-            && _lastInferPostTicks != 0
-            && sinceInferPostMs > 4000.0
-            && (_client.Connected ? !_client.InferBusyOrPending : false);
-        if (inferRequestStuck)
-        {
-            Request stuckReq = _lastInferReq!;
-            _lastInferPostTicks = Stopwatch.GetTimestamp();
-            _client.Post(stuckReq);
-            Log.Warn($"infer reply missing >4000ms while client idle; re-posting same serial #{stuckReq.Serial} kind={d.Kind}");
-        }
         if (hash == _lastHash)
         {
+            double sinceInferPostMs = _lastInferPostTicks == 0 ? 0.0 : (Stopwatch.GetTimestamp() - _lastInferPostTicks) * 1000.0 / Stopwatch.Frequency;
+            bool inferRequestStuck = r.State == ScanState.Ask
+                && _reply == null
+                && !_modelSwitching
+                && !_autoPlay.SlSolverOwnsCombat
+                && _lastInferReq != null
+                && _lastInferReq.Serial == _serial
+                && _lastInferPostTicks != 0
+                && sinceInferPostMs > 4000.0
+                && (_client.Connected ? !_client.InferBusyOrPending : false);
+            if (inferRequestStuck)
+            {
+                Request stuckReq = _lastInferReq!;
+                _lastInferPostTicks = Stopwatch.GetTimestamp();
+                _client.Post(stuckReq);
+                Log.Warn($"infer reply missing >4000ms on unchanged frame while client idle; re-posting serial #{stuckReq.Serial} kind={d.Kind}");
+            }
             if (_askedOpen && _shownState == ScanState.Ask && !_shownMapPeek && InputLog.Events.Count > 0)
             {
                 InputLog.PruneUnmatched(_asked);
@@ -1440,7 +1442,6 @@ public sealed class AdvisorLoop : IDisposable
             _shownLabels.Add(Labels.Of(d, i));
         }
         _contextLine = ContextLine(d, r);
-        _reply = null;
         if (_autoPlay.SlSolverOwnsCombat && d.Kind is DecisionKind.Combat or DecisionKind.CardSelect)
         {
             _explainCompareRow = -1;
@@ -1448,6 +1449,7 @@ public sealed class AdvisorLoop : IDisposable
             RenderSolverOwnedHud();
             return;
         }
+        _reply = null;
         _explainCompareRow = -1;
         _explainPending = false;
         Request req = new Request { Serial = ++_serial, Frame = frame };

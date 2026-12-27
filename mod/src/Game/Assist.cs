@@ -499,6 +499,26 @@ public static class Assist
         return true;
     }
 
+    public static bool IsCardRewardActionReady(LegalAction a)
+    {
+        try
+        {
+            if (a.Verb != Verb.PickOfferCard)
+            {
+                return true;
+            }
+            if (NOverlayStack.Instance?.Peek() is not NCardRewardSelectionScreen screen || !GodotObject.IsInstanceValid(screen))
+            {
+                return false;
+            }
+            return FindAll<NCardHolder>(screen._cardRow).Any(x => Clickable(x) && x._isClickable && x.CardModel == a.Source.Card);
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
     private static bool CardReward(LegalAction a)
     {
         if (NOverlayStack.Instance?.Peek() is not NCardRewardSelectionScreen screen || !GodotObject.IsInstanceValid(screen))
