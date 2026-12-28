@@ -104,6 +104,9 @@ public sealed class Config
     [JsonPropertyName("autoplay_solver_boss_seconds")] public int AutoplaySolverBossSeconds { get; set; } = 45;
     [JsonPropertyName("autoplay_solver_dop")] public int AutoplaySolverDop { get; set; } = 0;
     [JsonPropertyName("autoplay_solver_policy_fallback")] public bool AutoplaySolverPolicyFallback { get; set; } = true;
+    [JsonPropertyName("autoplay_solver_ai_turn_mode")] public string AutoplaySolverAiTurnMode { get; set; } = "death";
+    [JsonPropertyName("autoplay_macro_guard_enabled")] public bool AutoplayMacroGuardEnabled { get; set; } = false;
+    [JsonPropertyName("autoplay_macro_guard_hp_ratio")] public float AutoplayMacroGuardHpRatio { get; set; } = 0.55f;
     [JsonPropertyName("autoplay_auto_restart")] public bool AutoplayAutoRestart { get; set; } = false;
     [JsonPropertyName("autoplay_game_mode")] public string AutoplayGameMode { get; set; } = "AUTO";
     [JsonPropertyName("autoplay_mp_sparring")] public bool AutoplayMpSparring { get; set; } = false;
@@ -190,6 +193,14 @@ public sealed class Config
     public static string NormalizeAutoplayMacroEngine(string? engine)
     {
         return string.Equals(engine?.Trim(), "sl", StringComparison.OrdinalIgnoreCase) ? "sl" : "nosl";
+    }
+
+    public static string NormalizeSolverAiTurnMode(string? mode)
+    {
+        string m = (mode ?? "").Trim().ToLowerInvariant();
+        if (m == "off") return "off";
+        if (m is "not-all-dead" or "notalldead" or "c4") return "not-all-dead";
+        return "death";
     }
 
     private void MigrateLegacyDecisionMode()
@@ -311,6 +322,8 @@ public sealed class Config
         AutoplaySolverEliteSeconds = Math.Clamp(AutoplaySolverEliteSeconds, 5, 600);
         AutoplaySolverBossSeconds = Math.Clamp(AutoplaySolverBossSeconds, 5, 600);
         AutoplaySolverDop = Math.Clamp(AutoplaySolverDop, 0, 16);
+        AutoplaySolverAiTurnMode = NormalizeSolverAiTurnMode(AutoplaySolverAiTurnMode);
+        AutoplayMacroGuardHpRatio = Math.Clamp(AutoplayMacroGuardHpRatio, 0f, 1f);
         AutoplayCharacter = string.IsNullOrWhiteSpace(AutoplayCharacter) ? "AUTO" : AutoplayCharacter.Trim().ToUpperInvariant();
         AutoplayAscension = Math.Clamp(AutoplayAscension, -1, 10);
         ScanIntervalMs = Math.Clamp(ScanIntervalMs, 30, 2000);
@@ -372,6 +385,9 @@ public sealed class Config
         AutoplaySolverBossSeconds = d.AutoplaySolverBossSeconds;
         AutoplaySolverDop = d.AutoplaySolverDop;
         AutoplaySolverPolicyFallback = d.AutoplaySolverPolicyFallback;
+        AutoplaySolverAiTurnMode = d.AutoplaySolverAiTurnMode;
+        AutoplayMacroGuardEnabled = d.AutoplayMacroGuardEnabled;
+        AutoplayMacroGuardHpRatio = d.AutoplayMacroGuardHpRatio;
         AutoplayMpSparring = d.AutoplayMpSparring;
         AutoplayMpHost = d.AutoplayMpHost;
         AutoplayCharacter = d.AutoplayCharacter;

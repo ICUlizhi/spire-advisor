@@ -14,6 +14,7 @@ public sealed partial class AutoPlay
     public int SolverBossSeconds { get; set; } = 45;
     public int SolverDop { get; set; }
     public bool SolverPolicyFallback { get; set; } = true;
+    public string SolverAiTurnMode { get; set; } = "death";
 
     public bool SlSolverOwnsCombat
         => Enabled && SolverSessionMode && _slSolverDriving && !_slFallbackActive && !_slMpPolicyActive;
@@ -182,6 +183,33 @@ public sealed partial class AutoPlay
             return false;
         }
 
+        if (SolverPolicyFallback && SolverAiTurnMode != "off" && view.Valid && view.CombatActive && view.IsPlayerTurn
+            && !view.IsSearching && view.ResValid && !view.ResIsPreliminary)
+        {
+            bool resultForCurrentTurn = SolverAiTurnMode == "not-all-dead"
+                ? view.ResStartTurnNumber == view.TurnNumber
+                : (view.ResStartTurnNumber == view.TurnNumber || view.ResWasReused || view.ResReusedFromTurn >= 0)
+                    && view.ResSnapTurn >= view.TurnNumber;
+            bool isLethalPlan = view.ResOnlyDeathRoutesFound || view.ResIsDefeatProven
+                || (view.ResSnapPlayerDead && view.ResSnapPlayerHp <= 0)
+                || (view.ResSurvives == false && view.ResSnapPlayerHp <= 0);
+            bool shouldHandoff = resultForCurrentTurn && (SolverAiTurnMode == "not-all-dead"
+                ? !view.ResSnapAllEnemiesDead
+                : isLethalPlan);
+            if (shouldHandoff && run.Players.Count > 0)
+            {
+                int curHp = run.Players[0].Creature.CurrentHp;
+                _slFallbackActive = true;
+                _slSolverDriving = false;
+                CombatSolverBridge.TrySetFullAuto(false);
+                Log.Warn($"autoplay CombatSolver turn handoff ({SolverAiTurnMode}): turn={view.TurnNumber} curHp={curHp} OnlyDeath={view.ResOnlyDeathRoutesFound} PlayerDead={view.ResSnapPlayerDead} Survives={view.ResSurvives} projLoss={view.ResProjectedHpLost} potions={view.ResProjectedPotionCount} startTurn={view.ResStartTurnNumber} snapTurn={view.ResSnapTurn} reused={view.ResWasReused}; FullAuto OFF, AI drives this turn");
+                SetSlStatus(loop, SolverAiTurnMode == "not-all-dead"
+                    ? (Labels.Chinese ? "本回合策略接管（求解器未找到必胜路线）" : "AI driving turn (solver has no full-win route)")
+                    : (Labels.Chinese ? "本回合策略接管（求解器路线判死，AI 尝试药水与活路）" : "AI driving turn (solver route lethal; AI tries potions/alternatives)"));
+                return false;
+            }
+        }
+
         if (SolverPolicyFallback && promptOpen)
         {
             if (_slSelectionStallSinceMs < 0)
@@ -308,6 +336,11 @@ public sealed partial class AutoPlay
     {
         string baseText = Labels.Chinese ? "策略模型接管战斗" : "Policy AI driving combat";
         string suffix = Labels.Chinese ? "（求解器暂停兜底）" : " (solver paused fallback)";
+        if (view != null && (view.ResOnlyDeathRoutesFound || view.ResSnapPlayerDead))
+        {
+            suffix = Labels.Chinese ? "（求解器路线判死·本回合AI尝试活路/药水）" : " (solver lethal route; AI turn fallback)";
+            return baseText + suffix;
+        }
         if (view != null && string.Equals(view.LastStopReason, "consecutive_drift_replans", StringComparison.Ordinal))
         {
             suffix = Labels.Chinese ? "（求解器连续漂移，本回合兜底）" : " (solver drift fallback)";

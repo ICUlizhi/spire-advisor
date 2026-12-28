@@ -20,6 +20,8 @@ public static class CombatSolverBridge
     private static MethodInfo? _beginDelegation;
     private static MethodInfo? _endDelegation;
     private static MethodInfo? _captureBridgeSnapshot;
+    private static MethodInfo? _getCurrentResultForBugReport;
+    private static bool _resBridgeLogged;
     private static string? _resolveError;
 
     public static bool Available
@@ -70,6 +72,20 @@ public static class CombatSolverBridge
         public bool? StopOnDeathTurn;
         public bool? StopOnCombatEnd;
         public bool DelegationActive;
+        public bool ResValid;
+        public bool ResOnlyDeathRoutesFound;
+        public bool ResIsDefeatProven;
+        public bool ResIsPreliminary;
+        public bool ResWasReused;
+        public int ResStartTurnNumber = -1;
+        public int ResReusedFromTurn = -1;
+        public int ResProjectedHpLost = -1;
+        public int ResProjectedPotionCount = -1;
+        public bool ResSnapPlayerDead;
+        public bool ResSnapAllEnemiesDead;
+        public int ResSnapPlayerHp = -1;
+        public int ResSnapTurn = -1;
+        public bool? ResSurvives;
     }
 
     private static void EnsureResolved()
@@ -100,6 +116,8 @@ public static class CombatSolverBridge
                 _captureBridgeSnapshot = bridgeApi.GetMethod("CaptureSnapshot", BindingFlags.Public | BindingFlags.Static);
                 _delegationOptionsType = assembly.GetType("CombatSolver.Api.SolverDelegationOptions");
             }
+            Type? scType = assembly.GetType("CombatSolver.SolverController");
+            _getCurrentResultForBugReport = scType?.GetMethod("get_CurrentResultForBugReport", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
         }
         catch (Exception e)
         {
@@ -309,6 +327,7 @@ public static class CombatSolverBridge
                     view.StopOnDeathTurn = ReadProp(s, "StopOnDeathTurn") as bool?;
                     view.StopOnCombatEnd = ReadProp(s, "StopOnCombatEnd") as bool?;
                     view.DelegationActive = ReadBool(s, "DelegationActive");
+                    PopulateSolverResultInfo(view);
                     return view;
                 }
             }
@@ -346,7 +365,52 @@ public static class CombatSolverBridge
         {
             Log.Warn("CombatSolver CaptureView failed: " + e.GetBaseException().Message);
         }
+        PopulateSolverResultInfo(view);
         return view;
+    }
+
+    private static void PopulateSolverResultInfo(SolverView view)
+    {
+        if (_getCurrentResultForBugReport == null || CombatManager.Instance?.IsInProgress != true)
+        {
+            return;
+        }
+        try
+        {
+            object? res = _getCurrentResultForBugReport.Invoke(null, null);
+            if (res == null)
+            {
+                return;
+            }
+            view.ResValid = true;
+            view.ResOnlyDeathRoutesFound = ReadBool(res, "OnlyDeathRoutesFound");
+            view.ResIsDefeatProven = ReadBool(res, "IsDefeatProven");
+            view.ResIsPreliminary = ReadBool(res, "IsPreliminary");
+            view.ResWasReused = ReadBool(res, "WasReused");
+            view.ResStartTurnNumber = ReadInt(res, "StartTurnNumber", -1);
+            view.ResReusedFromTurn = ReadProp(res, "ReusedFromTurn") is int rf ? rf : -1;
+            view.ResProjectedHpLost = ReadInt(res, "ProjectedBattleHpLost", -1);
+            view.ResProjectedPotionCount = ReadInt(res, "ProjectedBattlePotionCount", -1);
+            object? snap = ReadProp(res, "Snapshot");
+            view.ResSnapPlayerDead = ReadBool(snap, "PlayerDead");
+            view.ResSnapAllEnemiesDead = ReadBool(snap, "AllEnemiesDead");
+            view.ResSnapPlayerHp = ReadInt(snap, "PlayerHp", -1);
+            view.ResSnapTurn = ReadInt(snap, "Turn", -1);
+            view.ResSurvives = ReadProp(ReadProp(res, "ComparisonQuality"), "Survives") as bool?;
+            if (!_resBridgeLogged)
+            {
+                _resBridgeLogged = true;
+                Log.Info($"CombatSolver SolverResult bridge bound (read-only): startTurn={view.ResStartTurnNumber} snapTurn={view.ResSnapTurn} onlyDeath={view.ResOnlyDeathRoutesFound} snapPlayerDead={view.ResSnapPlayerDead} allEnemiesDead={view.ResSnapAllEnemiesDead} projLoss={view.ResProjectedHpLost} survives={view.ResSurvives}");
+            }
+        }
+        catch (Exception e)
+        {
+            if (!_resBridgeLogged)
+            {
+                _resBridgeLogged = true;
+                Log.Warn("CombatSolver SolverResult read failed: " + e.GetBaseException().Message);
+            }
+        }
     }
 
     private static string StopReasonLabel(string? reason, bool zh)

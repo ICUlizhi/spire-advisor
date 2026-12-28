@@ -99,6 +99,8 @@ public sealed partial class AutoPlay : IDisposable
     public bool CombatOnly => Config.NormalizeAutoplayDecisionMode(DecisionMode) == "COMBAT";
     public bool SolverSessionMode => Config.NormalizeAutoplayCombatEngine(CombatEngine) == "solver";
     public bool AutoRestart { get; set; }
+    public bool MacroGuardEnabled { get; set; }
+    public float MacroGuardHpRatio { get; set; } = 0.55f;
     public string RestartGameMode { get; set; } = "AUTO";
     public bool MpSparring { get; set; }
     public bool MpHost { get; set; }
@@ -215,6 +217,9 @@ public sealed partial class AutoPlay : IDisposable
         SolverBossSeconds = Math.Clamp(cfg.AutoplaySolverBossSeconds, 5, 600);
         SolverDop = Math.Clamp(cfg.AutoplaySolverDop, 0, 16);
         SolverPolicyFallback = cfg.AutoplaySolverPolicyFallback;
+        SolverAiTurnMode = Config.NormalizeSolverAiTurnMode(cfg.AutoplaySolverAiTurnMode);
+        MacroGuardEnabled = cfg.AutoplayMacroGuardEnabled;
+        MacroGuardHpRatio = Math.Clamp(cfg.AutoplayMacroGuardHpRatio, 0f, 1f);
         if (prevSn != SolverNormalSeconds || prevSe != SolverEliteSeconds || prevSb != SolverBossSeconds || prevSd != SolverDop)
         {
             MarkSlDelegationDirty();
@@ -830,13 +835,13 @@ public sealed partial class AutoPlay : IDisposable
 
         int targetRow;
         bool isAuto = scan.State == ScanState.Auto;
+        JsonObject? reply = isAuto ? null : loop.AskReply;
         if (isAuto)
         {
             targetRow = scan.AutoIndex;
         }
         else
         {
-            JsonObject? reply = loop.AskReply;
             if (reply == null || loop.AskDecision == null || !ReferenceEquals(loop.AskDecision, d))
             {
                 _pendingSig = 0;
@@ -854,6 +859,11 @@ public sealed partial class AutoPlay : IDisposable
             loop.InvalidateInferenceForCurrentFrame($"targetRow={targetRow} out of [0,{d.Actions.Count})");
             _pendingSig = 0;
             return;
+        }
+
+        if (!isAuto && reply != null && MacroGuardEnabled)
+        {
+            ApplyMacroPolicyGuard(d, reply, ref targetRow);
         }
 
         // Include frame content hash & CardSelect pick progress so consecutive clicks on the same duplicate card class
@@ -985,6 +995,95 @@ public sealed partial class AutoPlay : IDisposable
         catch
         {
             // Non-fatal UI hygiene; never interrupt auto-play loop.
+        }
+    }
+
+    private void ApplyMacroPolicyGuard(Decision d, JsonObject reply, ref int targetRow)
+    {
+        try
+        {
+            if (reply["actions"] is not JsonArray arr || arr.Count == 0)
+            {
+                return;
+            }
+            RunState? run = RunManager.Instance?.DebugOnlyGetState();
+            if (run == null || run.Players.Count == 0)
+            {
+                return;
+            }
+            int curHp = run.Players[0].Creature.CurrentHp;
+            int maxHp = run.Players[0].Creature.MaxHp;
+            if (maxHp <= 0 || curHp / (float)maxHp >= MacroGuardHpRatio)
+            {
+                return;
+            }
+
+            if (d.Kind == DecisionKind.Map)
+            {
+                LegalAction cur = d.Actions[targetRow];
+                if (cur.Verb != Verb.Travel || cur.Source.MapPoint == null || cur.Source.MapPoint.PointType.ToString() != "Elite")
+                {
+                    return;
+                }
+                int bestRow = -1;
+                double bestProb = -1.0;
+                foreach (JsonObject? item in arr)
+                {
+                    if (item?["row"] is not JsonValue rv || !rv.TryGetValue(out int r)
+                        || r < 0 || r >= d.Actions.Count || item["banned"]?.GetValue<bool>() == true)
+                    {
+                        continue;
+                    }
+                    LegalAction la = d.Actions[r];
+                    if (la.Verb != Verb.Travel || la.Source.MapPoint == null)
+                    {
+                        continue;
+                    }
+                    string pt = la.Source.MapPoint.PointType.ToString();
+                    if (pt == "Elite" || pt == "Boss")
+                    {
+                        continue;
+                    }
+                    double prob = item["prob"] != null ? (double)item["prob"]! : 0.0;
+                    if (prob > bestProb)
+                    {
+                        bestProb = prob;
+                        bestRow = r;
+                    }
+                }
+                if (bestRow >= 0 && bestRow != targetRow)
+                {
+                    Log.Info($"autoplay macro guard (HP {curHp}/{maxHp} < {MacroGuardHpRatio:0.##}): replacing non-unique Elite row {targetRow} ({Labels.Of(d, targetRow)}) with {Labels.Of(d, bestRow)} (model prob={bestProb:0.###})");
+                    targetRow = bestRow;
+                }
+            }
+            else if (d.Kind == DecisionKind.Rest)
+            {
+                LegalAction cur = d.Actions[targetRow];
+                if (cur.Source.Kind != RefKind.RestOption || cur.Source.RestOption?.OptionId != "SMITH")
+                {
+                    return;
+                }
+                foreach (JsonObject? item in arr)
+                {
+                    if (item?["row"] is not JsonValue rv || !rv.TryGetValue(out int r)
+                        || r < 0 || r >= d.Actions.Count || item["banned"]?.GetValue<bool>() == true)
+                    {
+                        continue;
+                    }
+                    LegalAction la = d.Actions[r];
+                    if (la.Source.Kind == RefKind.RestOption && la.Source.RestOption?.OptionId == "HEAL")
+                    {
+                        Log.Info($"autoplay macro guard (HP {curHp}/{maxHp} < {MacroGuardHpRatio:0.##}): replacing Smith with Rest (HEAL row {r})");
+                        targetRow = r;
+                        return;
+                    }
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Log.Warn("macro guard error (keeping original choice): " + e.Message);
         }
     }
 
