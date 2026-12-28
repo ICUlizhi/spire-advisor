@@ -168,14 +168,22 @@ public sealed partial class AutoPlay
             _slPromptFallbackHeld = false;
             _slSelectionStallSinceMs = -1;
         }
+        if (promptOpen && _slPromptFallbackHeld)
+        {
+            _slSolverDriving = false;
+            SetSlStatus(loop, PolicyStatusForSlFallback(view));
+            return false;
+        }
+
+        if (_slFallbackActive)
+        {
+            _slSolverDriving = false;
+            SetSlStatus(loop, PolicyStatusForSlFallback(view));
+            return false;
+        }
+
         if (SolverPolicyFallback && promptOpen)
         {
-            if (_slPromptFallbackHeld)
-            {
-                _slSolverDriving = false;
-                SetSlStatus(loop, PolicyStatusForSlFallback(view));
-                return false;
-            }
             if (_slSelectionStallSinceMs < 0)
             {
                 _slSelectionStallSinceMs = _lastTickMs;
@@ -192,17 +200,18 @@ public sealed partial class AutoPlay
             }
         }
 
-        bool solverErrored = !string.IsNullOrEmpty(view.OverlayDetail)
-            && view.OverlayDetail.Contains("失败", StringComparison.Ordinal)
-            && (view.OverlayDetail.Contains("不一致", StringComparison.Ordinal) || view.OverlayDetail.Contains("无法", StringComparison.Ordinal));
-        if (SolverPolicyFallback && _slSolverDriving && !promptOpen && !view.IsSearching
-            && (solverErrored || (nowMsDelta(_lastTickMs, _slLastSolverChangeMs) > 12000.0)))
+        bool solverSelectError = !string.IsNullOrEmpty(view.OverlayDetail)
+            && view.OverlayDetail.Contains("选牌失败", StringComparison.Ordinal);
+        bool solverTrueIdleWedge = !view.IsSearching && !view.IsDeploying
+            && string.Equals(view.StatusCode, "idle", StringComparison.Ordinal)
+            && nowMsDelta(_lastTickMs, _slLastSolverChangeMs) > 20000.0;
+        if (SolverPolicyFallback && _slSolverDriving && !promptOpen && (solverSelectError || solverTrueIdleWedge))
         {
             _slFallbackActive = true;
             _slSolverDriving = false;
             CombatSolverBridge.TrySetFullAuto(false);
             double idleMs = nowMsDelta(_lastTickMs, _slLastSolverChangeMs);
-            Log.Warn($"autoplay CombatSolver wedged/error detected (status={view.StatusCode} idleMs={idleMs:0} detail={view.OverlayDetail}); FullAuto disabled, AI drives this turn");
+            Log.Warn($"autoplay CombatSolver wedged/error detected (selectError={solverSelectError}, status={view.StatusCode}, idleMs={idleMs:0}, detail={view.OverlayDetail}); FullAuto disabled, AI drives this turn");
             SetSlStatus(loop, PolicyStatusForSlFallback(view));
             return false;
         }
@@ -218,7 +227,6 @@ public sealed partial class AutoPlay
                 Log.Info($"autoplay CombatSolver driving combat: status={view.StatusCode} turn={view.TurnNumber} budget={view.EffectiveSolveSeconds}s potion={view.PotionPolicyName} (Wuppy HP in economic objective)");
             }
             _slSolverDriving = true;
-            _slFallbackActive = false;
             _slPauseStartedMs = -1;
             _slSelectionStallSinceMs = -1;
             SetSlStatus(loop, CombatSolverBridge.DescribeStatus(view));
@@ -226,13 +234,6 @@ public sealed partial class AutoPlay
         }
 
         _slSolverDriving = false;
-
-        if (_slFallbackActive)
-        {
-            _slSolverDriving = false;
-            SetSlStatus(loop, PolicyStatusForSlFallback(view));
-            return false;
-        }
 
         bool driftStop = string.Equals(view.LastStopReason, "consecutive_drift_replans", StringComparison.Ordinal);
         if (driftStop && SolverPolicyFallback)
