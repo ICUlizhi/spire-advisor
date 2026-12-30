@@ -100,7 +100,8 @@ public sealed partial class AutoPlay : IDisposable
     public bool SolverSessionMode => Config.NormalizeAutoplayCombatEngine(CombatEngine) == "solver";
     public bool AutoRestart { get; set; }
     public bool MacroGuardEnabled { get; set; }
-    public float MacroGuardHpRatio { get; set; } = 0.55f;
+    public float MacroGuardHpRatio { get; set; } = 0f;
+    public float MacroGuardPwinThreshold { get; set; } = 0.15f;
     public string RestartGameMode { get; set; } = "AUTO";
     public bool MpSparring { get; set; }
     public bool MpHost { get; set; }
@@ -220,6 +221,7 @@ public sealed partial class AutoPlay : IDisposable
         SolverAiTurnMode = Config.NormalizeSolverAiTurnMode(cfg.AutoplaySolverAiTurnMode);
         MacroGuardEnabled = cfg.AutoplayMacroGuardEnabled;
         MacroGuardHpRatio = Math.Clamp(cfg.AutoplayMacroGuardHpRatio, 0f, 1f);
+        MacroGuardPwinThreshold = Math.Clamp(cfg.AutoplayMacroGuardPwinThreshold, 0f, 1f);
         if (prevSn != SolverNormalSeconds || prevSe != SolverEliteSeconds || prevSb != SolverBossSeconds || prevSd != SolverDop)
         {
             MarkSlDelegationDirty();
@@ -1013,13 +1015,21 @@ public sealed partial class AutoPlay : IDisposable
             }
             int curHp = run.Players[0].Creature.CurrentHp;
             int maxHp = run.Players[0].Creature.MaxHp;
-            if (maxHp <= 0 || curHp / (float)maxHp >= MacroGuardHpRatio)
+            float hpRatio = maxHp > 0 ? curHp / (float)maxHp : 1f;
+            double pwin = -1.0;
+            if (reply["pwin"] is JsonValue pwv && pwv.TryGetValue(out double pw))
             {
-                return;
+                pwin = pw;
             }
+            bool lowHp = MacroGuardHpRatio > 0f && hpRatio < MacroGuardHpRatio;
+            bool lowPwin = MacroGuardPwinThreshold > 0f && pwin >= 0.0 && pwin < MacroGuardPwinThreshold;
 
             if (d.Kind == DecisionKind.Map)
             {
+                if (!lowHp && !lowPwin)
+                {
+                    return;
+                }
                 LegalAction cur = d.Actions[targetRow];
                 if (cur.Verb != Verb.Travel || cur.Source.MapPoint == null || cur.Source.MapPoint.PointType.ToString() != "Elite")
                 {
@@ -1044,7 +1054,7 @@ public sealed partial class AutoPlay : IDisposable
                     {
                         continue;
                     }
-                    double prob = item["prob"] != null ? (double)item["prob"]! : 0.0;
+                    double prob = item["prob"] is JsonValue pv && pv.TryGetValue(out double pr) ? pr : 0.0;
                     if (prob > bestProb)
                     {
                         bestProb = prob;
@@ -1053,12 +1063,19 @@ public sealed partial class AutoPlay : IDisposable
                 }
                 if (bestRow >= 0 && bestRow != targetRow)
                 {
-                    Log.Info($"autoplay macro guard (HP {curHp}/{maxHp} < {MacroGuardHpRatio:0.##}): replacing non-unique Elite row {targetRow} ({Labels.Of(d, targetRow)}) with {Labels.Of(d, bestRow)} (model prob={bestProb:0.###})");
+                    string reason = lowPwin
+                        ? $"pwin={pwin:0.###} < {MacroGuardPwinThreshold:0.##}"
+                        : $"HP {curHp}/{maxHp} ({hpRatio:0.##}) < {MacroGuardHpRatio:0.##}";
+                    Log.Info($"autoplay macro guard ({reason}, char={run.Players[0].Character?.Id.Entry}): replacing non-unique Elite row {targetRow} ({Labels.Of(d, targetRow)}) with {Labels.Of(d, bestRow)} (model prob={bestProb:0.###})");
                     targetRow = bestRow;
                 }
             }
             else if (d.Kind == DecisionKind.Rest)
             {
+                if (!lowHp)
+                {
+                    return;
+                }
                 LegalAction cur = d.Actions[targetRow];
                 if (cur.Source.Kind != RefKind.RestOption || cur.Source.RestOption?.OptionId != "SMITH")
                 {
