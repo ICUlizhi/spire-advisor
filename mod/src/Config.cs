@@ -111,6 +111,7 @@ public sealed class Config
     [JsonPropertyName("autoplay_macro_guard_hp_elite_ratio")] public float AutoplayMacroGuardHpEliteRatio { get; set; } = 0.55f;
     [JsonPropertyName("autoplay_macro_guard_hp_elite_pwin_max")] public float AutoplayMacroGuardHpElitePwinMax { get; set; } = 0.82f;
     [JsonPropertyName("autoplay_sunken_treasury_greed_guard")] public bool AutoplaySunkenTreasuryGreedGuard { get; set; } = true;
+    [JsonPropertyName("autoplay_kindle_heal_guard_hp_ratio")] public float AutoplayKindleHealGuardHpRatio { get; set; } = 0.65f;
     [JsonPropertyName("autoplay_auto_restart")] public bool AutoplayAutoRestart { get; set; } = false;
     [JsonPropertyName("autoplay_game_mode")] public string AutoplayGameMode { get; set; } = "AUTO";
     [JsonPropertyName("autoplay_mp_sparring")] public bool AutoplayMpSparring { get; set; } = false;
@@ -331,6 +332,7 @@ public sealed class Config
         AutoplayMacroGuardPwinThreshold = Math.Clamp(AutoplayMacroGuardPwinThreshold, 0f, 1f);
         AutoplayMacroGuardHpEliteRatio = Math.Clamp(AutoplayMacroGuardHpEliteRatio, 0f, 1f);
         AutoplayMacroGuardHpElitePwinMax = Math.Clamp(AutoplayMacroGuardHpElitePwinMax, 0f, 1f);
+        AutoplayKindleHealGuardHpRatio = Math.Clamp(AutoplayKindleHealGuardHpRatio, 0f, 1f);
         AutoplayCharacter = string.IsNullOrWhiteSpace(AutoplayCharacter) ? "AUTO" : AutoplayCharacter.Trim().ToUpperInvariant();
         AutoplayAscension = Math.Clamp(AutoplayAscension, -1, 10);
         ScanIntervalMs = Math.Clamp(ScanIntervalMs, 30, 2000);
@@ -399,6 +401,7 @@ public sealed class Config
         AutoplayMacroGuardHpEliteRatio = d.AutoplayMacroGuardHpEliteRatio;
         AutoplayMacroGuardHpElitePwinMax = d.AutoplayMacroGuardHpElitePwinMax;
         AutoplaySunkenTreasuryGreedGuard = d.AutoplaySunkenTreasuryGreedGuard;
+        AutoplayKindleHealGuardHpRatio = d.AutoplayKindleHealGuardHpRatio;
         AutoplayMpSparring = d.AutoplayMpSparring;
         AutoplayMpHost = d.AutoplayMpHost;
         AutoplayCharacter = d.AutoplayCharacter;

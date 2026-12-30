@@ -105,6 +105,7 @@ public sealed partial class AutoPlay : IDisposable
     public float MacroGuardHpEliteRatio { get; set; } = 0.55f;
     public float MacroGuardHpElitePwinMax { get; set; } = 0.82f;
     public bool SunkenTreasuryGreedGuard { get; set; } = true;
+    public float KindleHealGuardHpRatio { get; set; } = 0.65f;
     private Decision? _lastPolicyGuardLogDecision;
     private int _lastPolicyGuardLogOrigRow = -1;
     private int _lastPolicyGuardLogNewRow = -1;
@@ -231,6 +232,7 @@ public sealed partial class AutoPlay : IDisposable
         MacroGuardHpEliteRatio = Math.Clamp(cfg.AutoplayMacroGuardHpEliteRatio, 0f, 1f);
         MacroGuardHpElitePwinMax = Math.Clamp(cfg.AutoplayMacroGuardHpElitePwinMax, 0f, 1f);
         SunkenTreasuryGreedGuard = cfg.AutoplaySunkenTreasuryGreedGuard;
+        KindleHealGuardHpRatio = Math.Clamp(cfg.AutoplayKindleHealGuardHpRatio, 0f, 1f);
         if (prevSn != SolverNormalSeconds || prevSe != SolverEliteSeconds || prevSb != SolverBossSeconds || prevSd != SolverDop)
         {
             MarkSlDelegationDirty();
@@ -875,6 +877,7 @@ public sealed partial class AutoPlay : IDisposable
         if (!isAuto && reply != null)
         {
             ApplyEventPolicyGuard(d, reply, ref targetRow);
+            ApplyKindleHealGuard(d, reply, ref targetRow);
             if (MacroGuardEnabled)
             {
                 ApplyMacroPolicyGuard(d, reply, ref targetRow);
@@ -1095,6 +1098,73 @@ public sealed partial class AutoPlay : IDisposable
         catch (Exception e)
         {
             Log.Warn("event greed guard error (keeping original choice): " + e.Message);
+        }
+    }
+
+    private void ApplyKindleHealGuard(Decision d, JsonObject reply, ref int targetRow)
+    {
+        try
+        {
+            if (KindleHealGuardHpRatio <= 0f || d.Kind != DecisionKind.Rest)
+            {
+                return;
+            }
+            if (targetRow < 0 || targetRow >= d.Actions.Count)
+            {
+                return;
+            }
+            LegalAction cur = d.Actions[targetRow];
+            if (cur.Source.Kind != RefKind.RestOption || cur.Source.RestOption?.OptionId != "KINDLE")
+            {
+                return;
+            }
+            if (reply["actions"] is not JsonArray arr || arr.Count == 0)
+            {
+                return;
+            }
+            RunState? run = RunManager.Instance?.DebugOnlyGetState();
+            if (run == null || run.Players.Count == 0)
+            {
+                return;
+            }
+            int curHp = run.Players[0].Creature.CurrentHp;
+            int maxHp = run.Players[0].Creature.MaxHp;
+            if (maxHp <= 0)
+            {
+                return;
+            }
+            float hpRatio = curHp / (float)maxHp;
+            if (hpRatio >= KindleHealGuardHpRatio)
+            {
+                return;
+            }
+
+            int healRow = -1;
+            double healProb = 0.0;
+            foreach (JsonObject? item in arr)
+            {
+                if (item?["row"] is not JsonValue rv || !rv.TryGetValue(out int r)
+                    || r < 0 || r >= d.Actions.Count || item["banned"]?.GetValue<bool>() == true)
+                {
+                    continue;
+                }
+                LegalAction la = d.Actions[r];
+                if (la.Source.Kind == RefKind.RestOption && la.Source.RestOption?.OptionId == "HEAL")
+                {
+                    healRow = r;
+                    healProb = item["prob"] is JsonValue pv && pv.TryGetValue(out double pr) ? pr : 0.0;
+                    break;
+                }
+            }
+            if (healRow >= 0)
+            {
+                LogPolicyGuardOnce(d, targetRow, healRow, $"autoplay kindle guard (HP {curHp}/{maxHp} ({hpRatio:0.##}) < {KindleHealGuardHpRatio:0.##}, char={run.Players[0].Character?.Id.Entry}): replacing low-HP Kindle (relic charge) with Heal rest row {healRow} (model prob={healProb:0.###})");
+                targetRow = healRow;
+            }
+        }
+        catch (Exception e)
+        {
+            Log.Warn("kindle heal guard error (keeping original choice): " + e.Message);
         }
     }
 
