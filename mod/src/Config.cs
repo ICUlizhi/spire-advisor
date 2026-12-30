@@ -110,6 +110,7 @@ public sealed class Config
     [JsonPropertyName("autoplay_macro_guard_pwin_threshold")] public float AutoplayMacroGuardPwinThreshold { get; set; } = 0.15f;
     [JsonPropertyName("autoplay_macro_guard_hp_elite_ratio")] public float AutoplayMacroGuardHpEliteRatio { get; set; } = 0.55f;
     [JsonPropertyName("autoplay_macro_guard_hp_elite_pwin_max")] public float AutoplayMacroGuardHpElitePwinMax { get; set; } = 0.82f;
+    [JsonPropertyName("autoplay_sunken_treasury_greed_guard")] public bool AutoplaySunkenTreasuryGreedGuard { get; set; } = true;
     [JsonPropertyName("autoplay_auto_restart")] public bool AutoplayAutoRestart { get; set; } = false;
     [JsonPropertyName("autoplay_game_mode")] public string AutoplayGameMode { get; set; } = "AUTO";
     [JsonPropertyName("autoplay_mp_sparring")] public bool AutoplayMpSparring { get; set; } = false;
@@ -397,6 +398,7 @@ public sealed class Config
         AutoplayMacroGuardPwinThreshold = d.AutoplayMacroGuardPwinThreshold;
         AutoplayMacroGuardHpEliteRatio = d.AutoplayMacroGuardHpEliteRatio;
         AutoplayMacroGuardHpElitePwinMax = d.AutoplayMacroGuardHpElitePwinMax;
+        AutoplaySunkenTreasuryGreedGuard = d.AutoplaySunkenTreasuryGreedGuard;
         AutoplayMpSparring = d.AutoplayMpSparring;
         AutoplayMpHost = d.AutoplayMpHost;
         AutoplayCharacter = d.AutoplayCharacter;

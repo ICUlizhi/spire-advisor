@@ -104,6 +104,10 @@ public sealed partial class AutoPlay : IDisposable
     public float MacroGuardPwinThreshold { get; set; } = 0.15f;
     public float MacroGuardHpEliteRatio { get; set; } = 0.55f;
     public float MacroGuardHpElitePwinMax { get; set; } = 0.82f;
+    public bool SunkenTreasuryGreedGuard { get; set; } = true;
+    private Decision? _lastPolicyGuardLogDecision;
+    private int _lastPolicyGuardLogOrigRow = -1;
+    private int _lastPolicyGuardLogNewRow = -1;
     public string RestartGameMode { get; set; } = "AUTO";
     public bool MpSparring { get; set; }
     public bool MpHost { get; set; }
@@ -226,6 +230,7 @@ public sealed partial class AutoPlay : IDisposable
         MacroGuardPwinThreshold = Math.Clamp(cfg.AutoplayMacroGuardPwinThreshold, 0f, 1f);
         MacroGuardHpEliteRatio = Math.Clamp(cfg.AutoplayMacroGuardHpEliteRatio, 0f, 1f);
         MacroGuardHpElitePwinMax = Math.Clamp(cfg.AutoplayMacroGuardHpElitePwinMax, 0f, 1f);
+        SunkenTreasuryGreedGuard = cfg.AutoplaySunkenTreasuryGreedGuard;
         if (prevSn != SolverNormalSeconds || prevSe != SolverEliteSeconds || prevSb != SolverBossSeconds || prevSd != SolverDop)
         {
             MarkSlDelegationDirty();
@@ -867,9 +872,13 @@ public sealed partial class AutoPlay : IDisposable
             return;
         }
 
-        if (!isAuto && reply != null && MacroGuardEnabled)
+        if (!isAuto && reply != null)
         {
-            ApplyMacroPolicyGuard(d, reply, ref targetRow);
+            ApplyEventPolicyGuard(d, reply, ref targetRow);
+            if (MacroGuardEnabled)
+            {
+                ApplyMacroPolicyGuard(d, reply, ref targetRow);
+            }
         }
 
         // Include frame content hash & CardSelect pick progress so consecutive clicks on the same duplicate card class
@@ -1004,6 +1013,91 @@ public sealed partial class AutoPlay : IDisposable
         }
     }
 
+    private void LogPolicyGuardOnce(Decision d, int origRow, int newRow, string message)
+    {
+        if (!ReferenceEquals(_lastPolicyGuardLogDecision, d)
+            || _lastPolicyGuardLogOrigRow != origRow
+            || _lastPolicyGuardLogNewRow != newRow)
+        {
+            _lastPolicyGuardLogDecision = d;
+            _lastPolicyGuardLogOrigRow = origRow;
+            _lastPolicyGuardLogNewRow = newRow;
+            Log.Info(message);
+        }
+    }
+
+    private void ApplyEventPolicyGuard(Decision d, JsonObject reply, ref int targetRow)
+    {
+        try
+        {
+            if (!SunkenTreasuryGreedGuard || d.Kind != DecisionKind.Event)
+            {
+                return;
+            }
+            if (targetRow < 0 || targetRow >= d.Actions.Count)
+            {
+                return;
+            }
+            if (reply["actions"] is not JsonArray arr || arr.Count == 0)
+            {
+                return;
+            }
+
+            static bool IsChestRow(Decision dd, int r, string chestId)
+            {
+                if (r < 0 || r >= dd.Actions.Count)
+                {
+                    return false;
+                }
+                LegalAction la = dd.Actions[r];
+                if (la.Source.Kind != RefKind.EventOption)
+                {
+                    return false;
+                }
+                string tk = la.Source.EventOption.TextKey ?? "";
+                string lk = la.Source.EventOption.Title.LocEntryKey ?? "";
+                string blob = tk + "|" + lk;
+                return blob.Contains("SUNKEN_TREASURY", StringComparison.Ordinal)
+                    && blob.Contains(chestId, StringComparison.Ordinal);
+            }
+
+            if (!IsChestRow(d, targetRow, "SECOND_CHEST"))
+            {
+                return;
+            }
+
+            int firstRow = -1;
+            double bestFirstProb = -1.0;
+            foreach (JsonObject? item in arr)
+            {
+                if (item?["row"] is not JsonValue rv || !rv.TryGetValue(out int r)
+                    || r < 0 || r >= d.Actions.Count || item["banned"]?.GetValue<bool>() == true)
+                {
+                    continue;
+                }
+                if (!IsChestRow(d, r, "FIRST_CHEST"))
+                {
+                    continue;
+                }
+                double prob = item["prob"] is JsonValue pv && pv.TryGetValue(out double pr) ? pr : 0.0;
+                if (prob > bestFirstProb)
+                {
+                    bestFirstProb = prob;
+                    firstRow = r;
+                }
+            }
+            if (firstRow >= 0 && firstRow != targetRow)
+            {
+                LogPolicyGuardOnce(d, targetRow, firstRow, $"autoplay event guard (SUNKEN_TREASURY anti-GREED): replacing SECOND_CHEST row {targetRow} ({Labels.Of(d, targetRow)}) with FIRST_CHEST row {firstRow} ({Labels.Of(d, firstRow)}, model prob={bestFirstProb:0.###}) to avoid non-ethereal unplayable Greed curse");
+                targetRow = firstRow;
+            }
+        }
+        catch (Exception e)
+        {
+            Log.Warn("event greed guard error (keeping original choice): " + e.Message);
+        }
+    }
+
     private void ApplyMacroPolicyGuard(Decision d, JsonObject reply, ref int targetRow)
     {
         try
@@ -1074,7 +1168,7 @@ public sealed partial class AutoPlay : IDisposable
                         : (lowHpEliteConf
                             ? $"HP {curHp}/{maxHp} ({hpRatio:0.##}) < {MacroGuardHpEliteRatio:0.##} & pwin={pwin:0.###} < {MacroGuardHpElitePwinMax:0.##}"
                             : $"HP {curHp}/{maxHp} ({hpRatio:0.##}) < {MacroGuardHpRatio:0.##}");
-                    Log.Info($"autoplay macro guard ({reason}, char={run.Players[0].Character?.Id.Entry}): replacing non-unique Elite row {targetRow} ({Labels.Of(d, targetRow)}) with {Labels.Of(d, bestRow)} (model prob={bestProb:0.###})");
+                    LogPolicyGuardOnce(d, targetRow, bestRow, $"autoplay macro guard ({reason}, char={run.Players[0].Character?.Id.Entry}): replacing non-unique Elite row {targetRow} ({Labels.Of(d, targetRow)}) with {Labels.Of(d, bestRow)} (model prob={bestProb:0.###})");
                     targetRow = bestRow;
                 }
             }
@@ -1099,7 +1193,7 @@ public sealed partial class AutoPlay : IDisposable
                     LegalAction la = d.Actions[r];
                     if (la.Source.Kind == RefKind.RestOption && la.Source.RestOption?.OptionId == "HEAL")
                     {
-                        Log.Info($"autoplay macro guard (HP {curHp}/{maxHp} < {MacroGuardHpRatio:0.##}): replacing Smith with Rest (HEAL row {r})");
+                        LogPolicyGuardOnce(d, targetRow, r, $"autoplay macro guard (HP {curHp}/{maxHp} < {MacroGuardHpRatio:0.##}): replacing Smith with Rest (HEAL row {r})");
                         targetRow = r;
                         return;
                     }
