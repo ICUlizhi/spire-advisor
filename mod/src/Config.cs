@@ -108,6 +108,8 @@ public sealed class Config
     [JsonPropertyName("autoplay_macro_guard_enabled")] public bool AutoplayMacroGuardEnabled { get; set; } = true;
     [JsonPropertyName("autoplay_macro_guard_hp_ratio")] public float AutoplayMacroGuardHpRatio { get; set; } = 0f;
     [JsonPropertyName("autoplay_macro_guard_pwin_threshold")] public float AutoplayMacroGuardPwinThreshold { get; set; } = 0.15f;
+    [JsonPropertyName("autoplay_macro_guard_hp_elite_ratio")] public float AutoplayMacroGuardHpEliteRatio { get; set; } = 0.55f;
+    [JsonPropertyName("autoplay_macro_guard_hp_elite_pwin_max")] public float AutoplayMacroGuardHpElitePwinMax { get; set; } = 0.82f;
     [JsonPropertyName("autoplay_auto_restart")] public bool AutoplayAutoRestart { get; set; } = false;
     [JsonPropertyName("autoplay_game_mode")] public string AutoplayGameMode { get; set; } = "AUTO";
     [JsonPropertyName("autoplay_mp_sparring")] public bool AutoplayMpSparring { get; set; } = false;
@@ -326,6 +328,8 @@ public sealed class Config
         AutoplaySolverAiTurnMode = NormalizeSolverAiTurnMode(AutoplaySolverAiTurnMode);
         AutoplayMacroGuardHpRatio = Math.Clamp(AutoplayMacroGuardHpRatio, 0f, 1f);
         AutoplayMacroGuardPwinThreshold = Math.Clamp(AutoplayMacroGuardPwinThreshold, 0f, 1f);
+        AutoplayMacroGuardHpEliteRatio = Math.Clamp(AutoplayMacroGuardHpEliteRatio, 0f, 1f);
+        AutoplayMacroGuardHpElitePwinMax = Math.Clamp(AutoplayMacroGuardHpElitePwinMax, 0f, 1f);
         AutoplayCharacter = string.IsNullOrWhiteSpace(AutoplayCharacter) ? "AUTO" : AutoplayCharacter.Trim().ToUpperInvariant();
         AutoplayAscension = Math.Clamp(AutoplayAscension, -1, 10);
         ScanIntervalMs = Math.Clamp(ScanIntervalMs, 30, 2000);
@@ -391,6 +395,8 @@ public sealed class Config
         AutoplayMacroGuardEnabled = d.AutoplayMacroGuardEnabled;
         AutoplayMacroGuardHpRatio = d.AutoplayMacroGuardHpRatio;
         AutoplayMacroGuardPwinThreshold = d.AutoplayMacroGuardPwinThreshold;
+        AutoplayMacroGuardHpEliteRatio = d.AutoplayMacroGuardHpEliteRatio;
+        AutoplayMacroGuardHpElitePwinMax = d.AutoplayMacroGuardHpElitePwinMax;
         AutoplayMpSparring = d.AutoplayMpSparring;
         AutoplayMpHost = d.AutoplayMpHost;
         AutoplayCharacter = d.AutoplayCharacter;

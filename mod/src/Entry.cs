@@ -25,7 +25,7 @@ namespace SpireAdvisor;
 [ModInitializer("Init")]
 public static class Entry
 {
-    public const string Version = "1.12.1-macro-guard";
+    public const string Version = "1.12.2-macro-guard";
 
     public static bool IsBetaVersion =>
         Version.Contains("beta", StringComparison.OrdinalIgnoreCase)

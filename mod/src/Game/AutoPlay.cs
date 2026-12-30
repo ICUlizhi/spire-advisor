@@ -102,6 +102,8 @@ public sealed partial class AutoPlay : IDisposable
     public bool MacroGuardEnabled { get; set; }
     public float MacroGuardHpRatio { get; set; } = 0f;
     public float MacroGuardPwinThreshold { get; set; } = 0.15f;
+    public float MacroGuardHpEliteRatio { get; set; } = 0.55f;
+    public float MacroGuardHpElitePwinMax { get; set; } = 0.82f;
     public string RestartGameMode { get; set; } = "AUTO";
     public bool MpSparring { get; set; }
     public bool MpHost { get; set; }
@@ -222,6 +224,8 @@ public sealed partial class AutoPlay : IDisposable
         MacroGuardEnabled = cfg.AutoplayMacroGuardEnabled;
         MacroGuardHpRatio = Math.Clamp(cfg.AutoplayMacroGuardHpRatio, 0f, 1f);
         MacroGuardPwinThreshold = Math.Clamp(cfg.AutoplayMacroGuardPwinThreshold, 0f, 1f);
+        MacroGuardHpEliteRatio = Math.Clamp(cfg.AutoplayMacroGuardHpEliteRatio, 0f, 1f);
+        MacroGuardHpElitePwinMax = Math.Clamp(cfg.AutoplayMacroGuardHpElitePwinMax, 0f, 1f);
         if (prevSn != SolverNormalSeconds || prevSe != SolverEliteSeconds || prevSb != SolverBossSeconds || prevSd != SolverDop)
         {
             MarkSlDelegationDirty();
@@ -1023,10 +1027,12 @@ public sealed partial class AutoPlay : IDisposable
             }
             bool lowHp = MacroGuardHpRatio > 0f && hpRatio < MacroGuardHpRatio;
             bool lowPwin = MacroGuardPwinThreshold > 0f && pwin >= 0.0 && pwin < MacroGuardPwinThreshold;
+            bool lowHpEliteConf = MacroGuardHpEliteRatio > 0f && hpRatio < MacroGuardHpEliteRatio
+                && MacroGuardHpElitePwinMax > 0f && pwin >= 0.0 && pwin < MacroGuardHpElitePwinMax;
 
             if (d.Kind == DecisionKind.Map)
             {
-                if (!lowHp && !lowPwin)
+                if (!lowHp && !lowPwin && !lowHpEliteConf)
                 {
                     return;
                 }
@@ -1065,7 +1071,9 @@ public sealed partial class AutoPlay : IDisposable
                 {
                     string reason = lowPwin
                         ? $"pwin={pwin:0.###} < {MacroGuardPwinThreshold:0.##}"
-                        : $"HP {curHp}/{maxHp} ({hpRatio:0.##}) < {MacroGuardHpRatio:0.##}";
+                        : (lowHpEliteConf
+                            ? $"HP {curHp}/{maxHp} ({hpRatio:0.##}) < {MacroGuardHpEliteRatio:0.##} & pwin={pwin:0.###} < {MacroGuardHpElitePwinMax:0.##}"
+                            : $"HP {curHp}/{maxHp} ({hpRatio:0.##}) < {MacroGuardHpRatio:0.##}");
                     Log.Info($"autoplay macro guard ({reason}, char={run.Players[0].Character?.Id.Entry}): replacing non-unique Elite row {targetRow} ({Labels.Of(d, targetRow)}) with {Labels.Of(d, bestRow)} (model prob={bestProb:0.###})");
                     targetRow = bestRow;
                 }
