@@ -219,12 +219,12 @@ public sealed partial class AutoPlay : IDisposable
         DecisionMode = Config.NormalizeAutoplayDecisionMode(cfg.AutoplayDecisionMode);
         CombatEngine = Config.NormalizeAutoplayCombatEngine(cfg.AutoplayCombatEngine);
         MacroEngine = Config.NormalizeAutoplayMacroEngine(cfg.AutoplayMacroEngine);
-        int prevSn = SolverNormalSeconds, prevSe = SolverEliteSeconds, prevSb = SolverBossSeconds, prevSd = SolverDop, prevPms = SolverPotionMinHpSaved;
+        int prevSn = SolverNormalSeconds, prevSe = SolverEliteSeconds, prevSb = SolverBossSeconds, prevSd = SolverDop, prevPcc = SolverPotionCostCapHp;
         SolverNormalSeconds = Math.Clamp(cfg.AutoplaySolverNormalSeconds, 5, 600);
         SolverEliteSeconds = Math.Clamp(cfg.AutoplaySolverEliteSeconds, 5, 600);
         SolverBossSeconds = Math.Clamp(cfg.AutoplaySolverBossSeconds, 5, 600);
         SolverDop = Math.Clamp(cfg.AutoplaySolverDop, 0, 16);
-        SolverPotionMinHpSaved = cfg.AutoplaySolverPotionMinHpSaved <= 0 ? 0 : Math.Clamp(cfg.AutoplaySolverPotionMinHpSaved, 1, 100);
+        SolverPotionCostCapHp = cfg.AutoplaySolverPotionCostCapHp <= 0 ? 0 : Math.Clamp(cfg.AutoplaySolverPotionCostCapHp, 1, 100);
         SolverPolicyFallback = cfg.AutoplaySolverPolicyFallback;
         SolverAiTurnMode = Config.NormalizeSolverAiTurnMode(cfg.AutoplaySolverAiTurnMode);
         MacroGuardEnabled = cfg.AutoplayMacroGuardEnabled;
@@ -237,7 +237,7 @@ public sealed partial class AutoPlay : IDisposable
         DailyPolicyEnabled = cfg.AutoplayDailyPolicyEnabled;
         DailyBadgeWeight = float.IsFinite(cfg.AutoplayDailyBadgeWeight) ? Math.Clamp(cfg.AutoplayDailyBadgeWeight, 0f, 5f) : 1.0f;
         DailyAscension = Math.Clamp(cfg.AutoplayDailyAscension, -1, 10);
-        if (prevSn != SolverNormalSeconds || prevSe != SolverEliteSeconds || prevSb != SolverBossSeconds || prevSd != SolverDop || prevPms != SolverPotionMinHpSaved)
+        if (prevSn != SolverNormalSeconds || prevSe != SolverEliteSeconds || prevSb != SolverBossSeconds || prevSd != SolverDop || prevPcc != SolverPotionCostCapHp)
         {
             MarkSlDelegationDirty();
         }
