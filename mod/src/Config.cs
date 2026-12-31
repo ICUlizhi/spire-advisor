@@ -103,6 +103,7 @@ public sealed class Config
     [JsonPropertyName("autoplay_solver_elite_seconds")] public int AutoplaySolverEliteSeconds { get; set; } = 30;
     [JsonPropertyName("autoplay_solver_boss_seconds")] public int AutoplaySolverBossSeconds { get; set; } = 45;
     [JsonPropertyName("autoplay_solver_dop")] public int AutoplaySolverDop { get; set; } = 0;
+    [JsonPropertyName("autoplay_solver_potion_min_hp_saved")] public int AutoplaySolverPotionMinHpSaved { get; set; } = 8;
     [JsonPropertyName("autoplay_solver_policy_fallback")] public bool AutoplaySolverPolicyFallback { get; set; } = true;
     [JsonPropertyName("autoplay_solver_ai_turn_mode")] public string AutoplaySolverAiTurnMode { get; set; } = "death";
     [JsonPropertyName("autoplay_macro_guard_enabled")] public bool AutoplayMacroGuardEnabled { get; set; } = true;
@@ -331,6 +332,7 @@ public sealed class Config
         AutoplaySolverEliteSeconds = Math.Clamp(AutoplaySolverEliteSeconds, 5, 600);
         AutoplaySolverBossSeconds = Math.Clamp(AutoplaySolverBossSeconds, 5, 600);
         AutoplaySolverDop = Math.Clamp(AutoplaySolverDop, 0, 16);
+        AutoplaySolverPotionMinHpSaved = AutoplaySolverPotionMinHpSaved <= 0 ? 0 : Math.Clamp(AutoplaySolverPotionMinHpSaved, 1, 100);
         AutoplaySolverAiTurnMode = NormalizeSolverAiTurnMode(AutoplaySolverAiTurnMode);
         AutoplayMacroGuardHpRatio = Math.Clamp(AutoplayMacroGuardHpRatio, 0f, 1f);
         AutoplayMacroGuardPwinThreshold = Math.Clamp(AutoplayMacroGuardPwinThreshold, 0f, 1f);
@@ -399,6 +401,7 @@ public sealed class Config
         AutoplaySolverEliteSeconds = d.AutoplaySolverEliteSeconds;
         AutoplaySolverBossSeconds = d.AutoplaySolverBossSeconds;
         AutoplaySolverDop = d.AutoplaySolverDop;
+        AutoplaySolverPotionMinHpSaved = d.AutoplaySolverPotionMinHpSaved;
         AutoplaySolverPolicyFallback = d.AutoplaySolverPolicyFallback;
         AutoplaySolverAiTurnMode = d.AutoplaySolverAiTurnMode;
         AutoplayMacroGuardEnabled = d.AutoplayMacroGuardEnabled;

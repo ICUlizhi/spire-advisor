@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Runs;
@@ -23,6 +24,12 @@ public static class CombatSolverBridge
     private static MethodInfo? _getCurrentResultForBugReport;
     private static bool _resBridgeLogged;
     private static string? _resolveError;
+    private static MethodInfo? _getSolverSettingsCurrent;
+    private static MethodInfo? _applyInMemoryOverride;
+    private static MethodInfo? _cloneSolverSettingsData;
+    private static Dictionary<string, int>? _savedPotionOverridesBeforeSession;
+    private static bool _hasSavedPotionOverridesState;
+    private static int _appliedPotionMinHpSaved = -1;
 
     public static bool Available
     {
@@ -116,6 +123,11 @@ public static class CombatSolverBridge
                 _captureBridgeSnapshot = bridgeApi.GetMethod("CaptureSnapshot", BindingFlags.Public | BindingFlags.Static);
                 _delegationOptionsType = assembly.GetType("CombatSolver.Api.SolverDelegationOptions");
             }
+            Type? settingsType = assembly.GetType("CombatSolver.SolverSettings");
+            _getSolverSettingsCurrent = settingsType?.GetMethod("get_Current", BindingFlags.Public | BindingFlags.Static);
+            _applyInMemoryOverride = settingsType?.GetMethod("ApplyInMemoryOverride", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            Type? settingsDataType = settingsType?.GetMethod("get_Current", BindingFlags.Public | BindingFlags.Static)?.ReturnType;
+            _cloneSolverSettingsData = settingsDataType?.GetMethod("<Clone>$", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             Type? scType = assembly.GetType("CombatSolver.SolverController");
             _getCurrentResultForBugReport = scType?.GetMethod("get_CurrentResultForBugReport", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
         }
@@ -235,7 +247,7 @@ public static class CombatSolverBridge
     private static void SetProp(object target, string name, object? value)
         => target.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.Instance)?.SetValue(target, value);
 
-    public static bool BeginDelegation(int normalSeconds, int eliteSeconds, int bossSeconds, int fallbackSeconds, int dopOrZero)
+    public static bool BeginDelegation(int normalSeconds, int eliteSeconds, int bossSeconds, int fallbackSeconds, int dopOrZero, int potionMinHpSaved = 0)
     {
         EnsureResolved();
         if (!UnifiedApiAvailable || _delegationOptionsType == null || _beginDelegation == null)
@@ -253,7 +265,12 @@ public static class CombatSolverBridge
             SetProp(options, "FastDeployment", true);
             SetProp(options, "InterActionDelaySeconds", (double)0.05);
             object? ok = _beginDelegation.Invoke(null, new[] { options });
-            return ok is bool b && b;
+            bool okBool = ok is bool b && b;
+            if (okBool)
+            {
+                ApplySessionPotionThresholdOverride(potionMinHpSaved);
+            }
+            return okBool;
         }
         catch (Exception e)
         {
@@ -262,20 +279,129 @@ public static class CombatSolverBridge
         }
     }
 
-    public static void EndDelegation()
+    private static void ApplySessionPotionThresholdOverride(int potionMinHpSaved)
     {
-        EnsureResolved();
-        if (_endDelegation == null)
+        if (_getSolverSettingsCurrent == null || _applyInMemoryOverride == null || _cloneSolverSettingsData == null)
         {
+            Log.Warn($"CombatSolver potion_min_hp_saved override skipped: reflection handle missing (getCur={_getSolverSettingsCurrent != null}, applyMem={_applyInMemoryOverride != null}, clone={_cloneSolverSettingsData != null})");
             return;
         }
         try
         {
-            _endDelegation.Invoke(null, null);
+            if (potionMinHpSaved <= 0)
+            {
+                RestoreSessionPotionThresholdOverride();
+                return;
+            }
+            if (!_hasSavedPotionOverridesState)
+            {
+                object? before = _getSolverSettingsCurrent.Invoke(null, null);
+                var beforeDict = ReadProp(before, "PotionHpThresholdOverrides") as Dictionary<string, int>;
+                _savedPotionOverridesBeforeSession = beforeDict != null
+                    ? new Dictionary<string, int>(beforeDict)
+                    : null;
+                _hasSavedPotionOverridesState = true;
+            }
+
+            if (_appliedPotionMinHpSaved == potionMinHpSaved)
+            {
+                return;
+            }
+
+            object? cur = _getSolverSettingsCurrent.Invoke(null, null);
+            if (cur == null)
+            {
+                Log.Warn("CombatSolver potion_min_hp_saved override skipped: SolverSettings.Current is null");
+                return;
+            }
+            object clone = _cloneSolverSettingsData.Invoke(cur, null) ?? cur;
+            var dict = new Dictionary<string, int>();
+            var existing = ReadProp(clone, "PotionHpThresholdOverrides") as Dictionary<string, int>;
+            if (existing != null)
+            {
+                foreach (var kv in existing) dict[kv.Key] = kv.Value;
+            }
+            foreach (AbstractModel m in ModelDb.All)
+            {
+                if (m is PotionModel pm && pm.Id != null && !string.IsNullOrEmpty(pm.Id.Entry))
+                {
+                    dict[pm.Id.Entry] = potionMinHpSaved;
+                }
+            }
+            SetProp(clone, "PotionHpThresholdOverrides", dict);
+            _applyInMemoryOverride.Invoke(null, new object?[] { clone });
+            _appliedPotionMinHpSaved = potionMinHpSaved;
+
+            object? after = _getSolverSettingsCurrent.Invoke(null, null);
+            var afterDict = ReadProp(after, "PotionHpThresholdOverrides") as Dictionary<string, int>;
+            int verified = 0;
+            if (afterDict != null)
+            {
+                foreach (var kv in dict)
+                {
+                    if (afterDict.TryGetValue(kv.Key, out int v) && v == kv.Value) verified++;
+                }
+            }
+            string swift = afterDict != null && afterDict.TryGetValue("SWIFT_POTION", out int sv) ? sv.ToString() : "?";
+            string poison = afterDict != null && afterDict.TryGetValue("POISON_POTION", out int pv) ? pv.ToString() : "?";
+            Log.Info($"autoplay CombatSolver potion_min_hp_saved session override applied: minHpSaved={potionMinHpSaved} verified={verified}/{dict.Count} potions (SWIFT={swift}, POISON={poison}, in-memory only)");
+        }
+        catch (Exception e)
+        {
+            Log.Warn("CombatSolver potion_min_hp_saved session override failed (non-fatal, using native potion policy): " + e.GetBaseException().Message);
+        }
+    }
+
+    private static void RestoreSessionPotionThresholdOverride()
+    {
+        if (!_hasSavedPotionOverridesState)
+        {
+            return;
+        }
+        _hasSavedPotionOverridesState = false;
+        _appliedPotionMinHpSaved = -1;
+        try
+        {
+            if (_getSolverSettingsCurrent == null || _applyInMemoryOverride == null || _cloneSolverSettingsData == null)
+            {
+                return;
+            }
+            object? cur = _getSolverSettingsCurrent.Invoke(null, null);
+            if (cur == null)
+            {
+                return;
+            }
+            object clone = _cloneSolverSettingsData.Invoke(cur, null) ?? cur;
+            var savedCopy = _savedPotionOverridesBeforeSession != null
+                ? new Dictionary<string, int>(_savedPotionOverridesBeforeSession)
+                : null;
+            SetProp(clone, "PotionHpThresholdOverrides", savedCopy);
+            _applyInMemoryOverride.Invoke(null, new object?[] { clone });
+            _savedPotionOverridesBeforeSession = null;
+        }
+        catch (Exception e)
+        {
+            Log.Warn("CombatSolver potion_min_hp_saved session restore failed (in-memory only, disk settings unaffected): " + e.GetBaseException().Message);
+        }
+    }
+
+    public static void EndDelegation()
+    {
+        EnsureResolved();
+        try
+        {
+            if (_endDelegation != null)
+            {
+                _endDelegation.Invoke(null, null);
+            }
         }
         catch (Exception e)
         {
             Log.Warn("CombatSolver EndDelegation failed: " + e.GetBaseException().Message);
+        }
+        finally
+        {
+            RestoreSessionPotionThresholdOverride();
         }
     }
 
