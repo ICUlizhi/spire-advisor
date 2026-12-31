@@ -233,6 +233,9 @@ public sealed partial class AutoPlay : IDisposable
         MacroGuardHpElitePwinMax = Math.Clamp(cfg.AutoplayMacroGuardHpElitePwinMax, 0f, 1f);
         SunkenTreasuryGreedGuard = cfg.AutoplaySunkenTreasuryGreedGuard;
         KindleHealGuardHpRatio = Math.Clamp(cfg.AutoplayKindleHealGuardHpRatio, 0f, 1f);
+        DailyPolicyEnabled = cfg.AutoplayDailyPolicyEnabled;
+        DailyBadgeWeight = float.IsFinite(cfg.AutoplayDailyBadgeWeight) ? Math.Clamp(cfg.AutoplayDailyBadgeWeight, 0f, 5f) : 1.0f;
+        DailyAscension = Math.Clamp(cfg.AutoplayDailyAscension, -1, 10);
         if (prevSn != SolverNormalSeconds || prevSe != SolverEliteSeconds || prevSb != SolverBossSeconds || prevSd != SolverDop)
         {
             MarkSlDelegationDirty();
@@ -876,11 +879,20 @@ public sealed partial class AutoPlay : IDisposable
 
         if (!isAuto && reply != null)
         {
-            ApplyEventPolicyGuard(d, reply, ref targetRow);
-            ApplyKindleHealGuard(d, reply, ref targetRow);
-            if (MacroGuardEnabled)
+            RunState? policyRun = RunManager.Instance?.DebugOnlyGetState();
+            if (IsDailyPolicyRun(policyRun))
             {
-                ApplyMacroPolicyGuard(d, reply, ref targetRow);
+                ApplyEventPolicyGuard(d, reply, ref targetRow);
+                ApplyDailyChallengePolicy(d, reply, ref targetRow, policyRun!);
+            }
+            else
+            {
+                ApplyEventPolicyGuard(d, reply, ref targetRow);
+                ApplyKindleHealGuard(d, reply, ref targetRow);
+                if (MacroGuardEnabled)
+                {
+                    ApplyMacroPolicyGuard(d, reply, ref targetRow);
+                }
             }
         }
 
@@ -2552,8 +2564,11 @@ public sealed partial class AutoPlay : IDisposable
         int targetAscCfg = Ascension < 0 ? _lastRunAscension : Ascension;
         bool wantDread = string.Equals(RestartGameMode, "DREAD", StringComparison.OrdinalIgnoreCase)
             || (string.Equals(RestartGameMode, "AUTO", StringComparison.OrdinalIgnoreCase) && _lastRunGameMode == GameMode.Dread);
+        bool wantDaily = string.Equals(RestartGameMode, "DAILY", StringComparison.OrdinalIgnoreCase)
+            || (string.Equals(RestartGameMode, "AUTO", StringComparison.OrdinalIgnoreCase) && _lastRunGameMode == GameMode.Daily);
+        string launchModeLabel = wantDaily ? "Daily" : (wantDread ? "Dread" : "Standard");
 
-        Log.Info($"autoplay: starting new solo run (mode={(wantDread ? "Dread" : "Standard")} char={targetChar ?? "KEEP_CURRENT"} asc={(wantDread ? "A10(Dread)" : (targetAscCfg >= 0 ? "A" + targetAscCfg : "KEEP_CURRENT"))} rotating={_lastRunRotatingDread})");
+        Log.Info($"autoplay: starting new solo run (mode={launchModeLabel} char={targetChar ?? "KEEP_CURRENT"} asc={(wantDread ? "A10(Dread)" : (targetAscCfg >= 0 ? "A" + targetAscCfg : "KEEP_CURRENT"))} rotating={_lastRunRotatingDread})");
         spBtn.ForceClick();
 
         NCharacterSelectScreen? charSel = null;
@@ -2577,6 +2592,23 @@ public sealed partial class AutoPlay : IDisposable
         bool charSelVisible = charSel != null && GodotObject.IsInstanceValid(charSel) && charSel.Visible;
         if (!charSelVisible)
         {
+            if (wantDaily)
+            {
+                bool dailyLaunched = await TryLaunchDailyFromSubmenuAsync(mm, spSubmenu, targetChar);
+                if (dailyLaunched)
+                {
+                    return true;
+                }
+                spSubmenu = FindSingleplayerSubmenu(mm);
+                standard = spSubmenu?._standardButton
+                    ?? spSubmenu?.GetNodeOrNull<NButton>("%StandardButton")
+                    ?? mm.GetNodeOrNull<Control>("Submenus/SingleplayerSubmenu")?.GetNodeOrNull<NButton>("%StandardButton");
+                if (spSubmenu == null || !GodotObject.IsInstanceValid(spSubmenu) || !spSubmenu.Visible || standard == null)
+                {
+                    return false;
+                }
+                wantDread = false;
+            }
             if (wantDread)
             {
                 NButton? dreadBtn = spSubmenu?._dreadButton

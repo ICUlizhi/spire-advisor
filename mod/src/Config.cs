@@ -112,6 +112,9 @@ public sealed class Config
     [JsonPropertyName("autoplay_macro_guard_hp_elite_pwin_max")] public float AutoplayMacroGuardHpElitePwinMax { get; set; } = 0.82f;
     [JsonPropertyName("autoplay_sunken_treasury_greed_guard")] public bool AutoplaySunkenTreasuryGreedGuard { get; set; } = true;
     [JsonPropertyName("autoplay_kindle_heal_guard_hp_ratio")] public float AutoplayKindleHealGuardHpRatio { get; set; } = 0.65f;
+    [JsonPropertyName("autoplay_daily_policy_enabled")] public bool AutoplayDailyPolicyEnabled { get; set; } = true;
+    [JsonPropertyName("autoplay_daily_badge_weight")] public float AutoplayDailyBadgeWeight { get; set; } = 1.0f;
+    [JsonPropertyName("autoplay_daily_ascension")] public int AutoplayDailyAscension { get; set; } = 0;
     [JsonPropertyName("autoplay_auto_restart")] public bool AutoplayAutoRestart { get; set; } = false;
     [JsonPropertyName("autoplay_game_mode")] public string AutoplayGameMode { get; set; } = "AUTO";
     [JsonPropertyName("autoplay_mp_sparring")] public bool AutoplayMpSparring { get; set; } = false;
@@ -176,6 +179,7 @@ public sealed class Config
             "AUTO" => "AUTO",
             "STANDARD" => "STANDARD",
             "DREAD" => "DREAD",
+            "DAILY" or "DAILY_RUN" => "DAILY",
             _ => "AUTO",
         };
     }
@@ -333,6 +337,8 @@ public sealed class Config
         AutoplayMacroGuardHpEliteRatio = Math.Clamp(AutoplayMacroGuardHpEliteRatio, 0f, 1f);
         AutoplayMacroGuardHpElitePwinMax = Math.Clamp(AutoplayMacroGuardHpElitePwinMax, 0f, 1f);
         AutoplayKindleHealGuardHpRatio = Math.Clamp(AutoplayKindleHealGuardHpRatio, 0f, 1f);
+        AutoplayDailyBadgeWeight = float.IsFinite(AutoplayDailyBadgeWeight) ? Math.Clamp(AutoplayDailyBadgeWeight, 0f, 5f) : 1.0f;
+        AutoplayDailyAscension = Math.Clamp(AutoplayDailyAscension, -1, 10);
         AutoplayCharacter = string.IsNullOrWhiteSpace(AutoplayCharacter) ? "AUTO" : AutoplayCharacter.Trim().ToUpperInvariant();
         AutoplayAscension = Math.Clamp(AutoplayAscension, -1, 10);
         ScanIntervalMs = Math.Clamp(ScanIntervalMs, 30, 2000);
@@ -402,6 +408,9 @@ public sealed class Config
         AutoplayMacroGuardHpElitePwinMax = d.AutoplayMacroGuardHpElitePwinMax;
         AutoplaySunkenTreasuryGreedGuard = d.AutoplaySunkenTreasuryGreedGuard;
         AutoplayKindleHealGuardHpRatio = d.AutoplayKindleHealGuardHpRatio;
+        AutoplayDailyPolicyEnabled = d.AutoplayDailyPolicyEnabled;
+        AutoplayDailyBadgeWeight = d.AutoplayDailyBadgeWeight;
+        AutoplayDailyAscension = d.AutoplayDailyAscension;
         AutoplayMpSparring = d.AutoplayMpSparring;
         AutoplayMpHost = d.AutoplayMpHost;
         AutoplayCharacter = d.AutoplayCharacter;

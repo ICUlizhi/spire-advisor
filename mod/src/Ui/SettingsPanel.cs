@@ -507,6 +507,7 @@ public sealed class SettingsPanel : IDisposable
             ("AUTO", "跟随上局", "Follow Last"),
             ("STANDARD", "标准", "Standard"),
             ("DREAD", "恐惧", "Dread"),
+            ("DAILY", "每日挑战", "Daily"),
         };
         AddCycleSelector(restartFlow, zh ? "重开模式:" : "Restart Mode:", modeOpts.Length,
             () =>
