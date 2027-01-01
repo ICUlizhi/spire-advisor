@@ -104,6 +104,8 @@ public sealed class Config
     [JsonPropertyName("autoplay_solver_boss_seconds")] public int AutoplaySolverBossSeconds { get; set; } = 45;
     [JsonPropertyName("autoplay_solver_dop")] public int AutoplaySolverDop { get; set; } = 0;
     [JsonPropertyName("autoplay_solver_potion_cost_cap_hp")] public int AutoplaySolverPotionCostCapHp { get; set; } = 9;
+    [JsonPropertyName("autoplay_pre_elite_potion_hold_cost_hp")] public int AutoplayPreElitePotionHoldCostHp { get; set; } = 20;
+    [JsonPropertyName("autoplay_pre_elite_potion_hold_min_hp_ratio")] public float AutoplayPreElitePotionHoldMinHpRatio { get; set; } = 0.65f;
     [JsonPropertyName("autoplay_solver_policy_fallback")] public bool AutoplaySolverPolicyFallback { get; set; } = true;
     [JsonPropertyName("autoplay_solver_ai_turn_mode")] public string AutoplaySolverAiTurnMode { get; set; } = "death";
     [JsonPropertyName("autoplay_macro_guard_enabled")] public bool AutoplayMacroGuardEnabled { get; set; } = true;
@@ -333,6 +335,8 @@ public sealed class Config
         AutoplaySolverBossSeconds = Math.Clamp(AutoplaySolverBossSeconds, 5, 600);
         AutoplaySolverDop = Math.Clamp(AutoplaySolverDop, 0, 16);
         AutoplaySolverPotionCostCapHp = AutoplaySolverPotionCostCapHp <= 0 ? 0 : Math.Clamp(AutoplaySolverPotionCostCapHp, 1, 100);
+        AutoplayPreElitePotionHoldCostHp = AutoplayPreElitePotionHoldCostHp <= 0 ? 0 : Math.Clamp(AutoplayPreElitePotionHoldCostHp, 1, 100);
+        AutoplayPreElitePotionHoldMinHpRatio = float.IsFinite(AutoplayPreElitePotionHoldMinHpRatio) ? Math.Clamp(AutoplayPreElitePotionHoldMinHpRatio, 0f, 1f) : 0.65f;
         AutoplaySolverAiTurnMode = NormalizeSolverAiTurnMode(AutoplaySolverAiTurnMode);
         AutoplayMacroGuardHpRatio = Math.Clamp(AutoplayMacroGuardHpRatio, 0f, 1f);
         AutoplayMacroGuardPwinThreshold = Math.Clamp(AutoplayMacroGuardPwinThreshold, 0f, 1f);
@@ -402,6 +406,8 @@ public sealed class Config
         AutoplaySolverBossSeconds = d.AutoplaySolverBossSeconds;
         AutoplaySolverDop = d.AutoplaySolverDop;
         AutoplaySolverPotionCostCapHp = d.AutoplaySolverPotionCostCapHp;
+        AutoplayPreElitePotionHoldCostHp = d.AutoplayPreElitePotionHoldCostHp;
+        AutoplayPreElitePotionHoldMinHpRatio = d.AutoplayPreElitePotionHoldMinHpRatio;
         AutoplaySolverPolicyFallback = d.AutoplaySolverPolicyFallback;
         AutoplaySolverAiTurnMode = d.AutoplaySolverAiTurnMode;
         AutoplayMacroGuardEnabled = d.AutoplayMacroGuardEnabled;

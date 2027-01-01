@@ -4,9 +4,11 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using SpireAdvisor.Decisions;
 
@@ -29,7 +31,7 @@ public static class CombatSolverBridge
     private static MethodInfo? _cloneSolverSettingsData;
     private static Dictionary<string, int>? _savedPotionOverridesBeforeSession;
     private static bool _hasSavedPotionOverridesState;
-    private static int _appliedPotionCostCapHp = -1;
+    private static string? _appliedPotionOverrideSig;
     private static MethodInfo? _defaultPotionStrategicCost;
 
     public static bool Available
@@ -250,7 +252,7 @@ public static class CombatSolverBridge
     private static void SetProp(object target, string name, object? value)
         => target.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.Instance)?.SetValue(target, value);
 
-    public static bool BeginDelegation(int normalSeconds, int eliteSeconds, int bossSeconds, int fallbackSeconds, int dopOrZero, int potionCostCapHp = 0)
+    public static bool BeginDelegation(int normalSeconds, int eliteSeconds, int bossSeconds, int fallbackSeconds, int dopOrZero, int potionCostCapHp = 0, int preElitePotionHoldCostHp = 0, float preElitePotionHoldMinHpRatio = 0.65f)
     {
         EnsureResolved();
         if (!UnifiedApiAvailable || _delegationOptionsType == null || _beginDelegation == null)
@@ -271,7 +273,7 @@ public static class CombatSolverBridge
             bool okBool = ok is bool b && b;
             if (okBool)
             {
-                ApplySessionPotionCostCap(potionCostCapHp);
+                ApplySessionPotionCostCap(potionCostCapHp, preElitePotionHoldCostHp, preElitePotionHoldMinHpRatio);
             }
             return okBool;
         }
@@ -282,7 +284,56 @@ public static class CombatSolverBridge
         }
     }
 
-    private static void ApplySessionPotionCostCap(int capHp)
+    private static bool IsForcedNextEliteHoldContext(RunState? rs, float minHpRatio, int curHp, int maxHp)
+    {
+        try
+        {
+            if (rs == null || maxHp <= 0) return false;
+            if ((double)curHp / maxHp + 1e-9 < minHpRatio) return false;
+            if (rs.CurrentRoom == null || rs.CurrentRoom.RoomType != RoomType.Monster) return false;
+            ActMap map = rs.Map;
+            IReadOnlyList<MapCoord> visited = rs.VisitedMapCoords;
+            if (map == null || visited == null || visited.Count == 0) return false;
+            MapCoord last = visited[visited.Count - 1];
+            List<MapPoint> nextPoints = new List<MapPoint>();
+            if (map.SecondBossMapPoint != null && last == map.BossMapPoint.coord)
+            {
+                nextPoints.Add(map.SecondBossMapPoint);
+            }
+            else if (last.row == map.GetRowCount() - 1)
+            {
+                nextPoints.Add(map.BossMapPoint);
+            }
+            else
+            {
+                MapPoint? point = map.GetPoint(last);
+                if (point == null)
+                {
+                    nextPoints.Add(map.StartingMapPoint);
+                }
+                else
+                {
+                    foreach (MapPoint np in MapTravel.GetTravelablePointsFrom(rs, point))
+                    {
+                        nextPoints.Add(np);
+                    }
+                }
+            }
+            if (nextPoints.Count == 0) return false;
+            foreach (MapPoint np in nextPoints)
+            {
+                if (np == null || np.PointType != MapPointType.Elite) return false;
+            }
+            return true;
+        }
+        catch (Exception e)
+        {
+            Log.Warn("CombatSolver pre-elite potion hold context check failed (defaulting off): " + e.GetBaseException().Message);
+            return false;
+        }
+    }
+
+    private static void ApplySessionPotionCostCap(int capHp, int holdCostHp, float holdMinHpRatio)
     {
         if (_getSolverSettingsCurrent == null || _applyInMemoryOverride == null || _cloneSolverSettingsData == null || _defaultPotionStrategicCost == null)
         {
@@ -291,7 +342,7 @@ public static class CombatSolverBridge
         }
         try
         {
-            if (capHp <= 0)
+            if (capHp <= 0 && holdCostHp <= 0)
             {
                 RestoreSessionPotionCostCap();
                 return;
@@ -306,14 +357,24 @@ public static class CombatSolverBridge
                 _hasSavedPotionOverridesState = true;
             }
 
-            if (_appliedPotionCostCapHp == capHp)
-            {
-                return;
-            }
-
             RunState? rs = RunManager.Instance?.DebugOnlyGetState();
             int maxHp = rs != null && rs.Players.Count > 0 ? rs.Players[0].Creature.MaxHp : 70;
             if (maxHp <= 0) maxHp = 70;
+            int curHp = rs != null && rs.Players.Count > 0 ? rs.Players[0].Creature.CurrentHp : maxHp;
+            float hpRatio = maxHp > 0 ? (float)curHp / maxHp : 0f;
+            bool preEliteHold = holdCostHp > 0 && IsForcedNextEliteHoldContext(rs, holdMinHpRatio, curHp, maxHp);
+
+            if (capHp <= 0 && !preEliteHold)
+            {
+                RestoreSessionPotionCostCap();
+                return;
+            }
+
+            string sig = preEliteHold ? $"hold:{holdCostHp}:{maxHp}" : $"cap:{capHp}:{maxHp}";
+            if (_appliedPotionOverrideSig == sig)
+            {
+                return;
+            }
 
             object? cur = _getSolverSettingsCurrent.Invoke(null, null);
             if (cur == null)
@@ -327,13 +388,22 @@ public static class CombatSolverBridge
                 : new Dictionary<string, int>();
 
             int loweredCount = 0;
+            int raisedCount = 0;
             foreach (AbstractModel m in ModelDb.All)
             {
                 if (m is PotionModel pm && pm.Id != null && !string.IsNullOrEmpty(pm.Id.Entry))
                 {
                     object? raw = _defaultPotionStrategicCost.Invoke(null, new object?[] { pm, false, maxHp });
                     int nativeCost = raw is int ic ? ic : 0;
-                    if (nativeCost > capHp)
+                    if (preEliteHold)
+                    {
+                        if (nativeCost > 0 && nativeCost < holdCostHp)
+                        {
+                            dict[pm.Id.Entry] = holdCostHp;
+                            raisedCount++;
+                        }
+                    }
+                    else if (capHp > 0 && nativeCost > capHp)
                     {
                         dict[pm.Id.Entry] = capHp;
                         loweredCount++;
@@ -343,7 +413,7 @@ public static class CombatSolverBridge
 
             SetProp(clone, "PotionHpThresholdOverrides", dict);
             _applyInMemoryOverride.Invoke(null, new object?[] { clone });
-            _appliedPotionCostCapHp = capHp;
+            _appliedPotionOverrideSig = sig;
 
             object? after = _getSolverSettingsCurrent.Invoke(null, null);
             var afterDict = ReadProp(after, "PotionHpThresholdOverrides") as Dictionary<string, int>;
@@ -368,8 +438,16 @@ public static class CombatSolverBridge
                 return "?";
             }
             string swiftAfter = afterDict != null && afterDict.TryGetValue("SWIFT_POTION", out int sv) ? sv.ToString() : "native";
-            string poisonAfter = afterDict != null && afterDict.TryGetValue("POISON_POTION", out int pv) ? pv.ToString() : "native";
-            Log.Info($"autoplay CombatSolver potion cost cap session override applied: capHp={capHp} lowered={loweredCount} potions (SWIFT {NativeStr("SWIFT_POTION")}->{swiftAfter}, POISON {NativeStr("POISON_POTION")}->{poisonAfter}, never raised any, verified={verified}/{dict.Count}, in-memory only)");
+            if (preEliteHold)
+            {
+                string dropletAfter = afterDict != null && afterDict.TryGetValue("DROPLET_OF_PRECOGNITION", out int dv) ? dv.ToString() : "native";
+                Log.Info($"autoplay CombatSolver pre-elite potion hold override applied: next=all-Elite hp={curHp}/{maxHp} ({hpRatio:0.00}) holdFloorHp={holdCostHp} raised={raisedCount} potions (never below native, SWIFT {NativeStr("SWIFT_POTION")}->{swiftAfter}, DROPLET {NativeStr("DROPLET_OF_PRECOGNITION")}->{dropletAfter}, verified={verified}/{dict.Count}, in-memory only)");
+            }
+            else
+            {
+                string poisonAfter = afterDict != null && afterDict.TryGetValue("POISON_POTION", out int pv) ? pv.ToString() : "native";
+                Log.Info($"autoplay CombatSolver potion cost cap session override applied: capHp={capHp} lowered={loweredCount} potions (SWIFT {NativeStr("SWIFT_POTION")}->{swiftAfter}, POISON {NativeStr("POISON_POTION")}->{poisonAfter}, never raised any, verified={verified}/{dict.Count}, in-memory only)");
+            }
         }
         catch (Exception e)
         {
@@ -384,7 +462,7 @@ public static class CombatSolverBridge
             return;
         }
         _hasSavedPotionOverridesState = false;
-        _appliedPotionCostCapHp = -1;
+        _appliedPotionOverrideSig = null;
         try
         {
             if (_getSolverSettingsCurrent == null || _applyInMemoryOverride == null || _cloneSolverSettingsData == null)

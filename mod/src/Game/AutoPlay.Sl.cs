@@ -14,6 +14,8 @@ public sealed partial class AutoPlay
     public int SolverBossSeconds { get; set; } = 45;
     public int SolverDop { get; set; }
     public int SolverPotionCostCapHp { get; set; } = 9;
+    public int SolverPreElitePotionHoldCostHp { get; set; } = 20;
+    public float SolverPreElitePotionHoldMinHpRatio { get; set; } = 0.65f;
     public bool SolverPolicyFallback { get; set; } = true;
     public string SolverAiTurnMode { get; set; } = "death";
 
@@ -125,7 +127,8 @@ public sealed partial class AutoPlay
         {
             int fallbackSec = Math.Max(SolverNormalSeconds, Math.Max(SolverEliteSeconds, SolverBossSeconds));
             bool ok = CombatSolverBridge.BeginDelegation(
-                SolverNormalSeconds, SolverEliteSeconds, SolverBossSeconds, fallbackSec, SolverDop, SolverPotionCostCapHp);
+                SolverNormalSeconds, SolverEliteSeconds, SolverBossSeconds, fallbackSec, SolverDop, SolverPotionCostCapHp,
+                SolverPreElitePotionHoldCostHp, SolverPreElitePotionHoldMinHpRatio);
             if (ok)
             {
                 bool first = !_slDelegationActive;
